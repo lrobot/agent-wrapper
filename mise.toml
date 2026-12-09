@@ -1,0 +1,24 @@
+[tools]
+go = "1.27"
+
+[tasks.build]
+description = "Cross-compile cld for all 6 platforms (arg: version, default 0.0.0-dev)"
+run = "./scripts/build.sh"
+
+[tasks.release]
+description = "Build, tag and publish a GitHub release (arg: version, e.g. 0.1.0)"
+run = "./scripts/release.sh"
+
+[tasks.check]
+description = "Run go vet and the test suite"
+run = [
+  "go vet ./...",
+  "go test ./...",
+]
+
+[tasks.install-local]
+description = "Build for the host platform and install to ~/.local/bin/cld"
+run = """
+mkdir -p "$HOME/.local/bin"
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o "$HOME/.local/bin/cld" .
+"""
