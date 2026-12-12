@@ -29,7 +29,7 @@ Usage:
   cdx <instance> [args...]   run Codex through <instance>
   cdx --list                 list instances enabled for cdx (codex_enable = true)
   cdx <instance> _modelselect
-                             pick the model for an instance and save the choice
+                             select a live /models subset for the Codex /model menu
   cdx completion <shell>     print completion for bash, zsh or pwsh
   cdx --version              print version
 
@@ -187,6 +187,9 @@ func runOfficial(argv []string) error {
 
 // runInstance launches codex through one instance.
 func runInstance(inst *instances.Instance, def instances.Defaults, argv []string) error {
+	if !instanceNamePattern.MatchString(inst.Name) {
+		return fmt.Errorf("invalid profile instance name %q", inst.Name)
+	}
 	cfgPath := modelConfigPath(inst.Name)
 
 	if len(argv) > 0 && argv[0] == "_modelselect" {
@@ -202,9 +205,9 @@ func runInstance(inst *instances.Instance, def instances.Defaults, argv []string
 	if err != nil {
 		return err
 	}
-	model := cfg.Get("model")
-	if model == "" {
-		fmt.Printf("No model selected for instance %q, running first-time setup...\n", inst.Name)
+	catalog := cfg.CodexCatalog()
+	if len(catalog) == 0 {
+		fmt.Printf("No models selected for instance %q, running first-time setup...\n", inst.Name)
 		if err := RunModelSelect(inst, cfgPath); err != nil {
 			return err
 		}
@@ -212,10 +215,18 @@ func runInstance(inst *instances.Instance, def instances.Defaults, argv []string
 		if err != nil {
 			return err
 		}
-		model = cfg.Get("model")
+		catalog = cfg.CodexCatalog()
 	}
-	if model == "" {
-		return fmt.Errorf("no model selected in %s; run: cdx %s _modelselect", cfgPath, inst.Name)
+	if len(catalog) == 0 {
+		return fmt.Errorf("no models selected in %s; run: cdx %s _modelselect", cfgPath, inst.Name)
+	}
+
+	// The first catalog entry is the starting model; codex's /model menu offers the
+	// rest from the generated catalog.
+	model := catalog[0]
+	catalogFile, err := writeCatalog(inst.Name, catalog, cfg.Context)
+	if err != nil {
+		return err
 	}
 
 	profile := profileName(inst.Name)
@@ -237,18 +248,19 @@ func runInstance(inst *instances.Instance, def instances.Defaults, argv []string
 
 	args := buildLaunchArgs(profile, def.CdxBypassApprovals, argv)
 
-	reportInstance(inst, model, profilePath, def.CdxBypassApprovals)
+	reportInstance(inst, model, profilePath, catalogFile, len(catalog), def.CdxBypassApprovals)
 	return Launch(bin, args, BuildEnv(env))
 }
 
 // reportInstance prints what the next process will use, so a misconfiguration is
 // visible before codex starts.
-func reportInstance(inst *instances.Instance, model, profilePath string, bypassApprovals bool) {
+func reportInstance(inst *instances.Instance, model, profilePath, catalogFile string, catalogSize int, bypassApprovals bool) {
 	fmt.Printf("instance: %s  type: %s\n", inst.Name, inst.TypeName)
 	fmt.Printf("base_url: %s\n", inst.ResponsesWire)
 	fmt.Printf("wire_api: responses\n")
-	fmt.Printf("model: %s\n", model)
+	fmt.Printf("model: %s  (catalog: %d models)\n", model, catalogSize)
 	fmt.Printf("profile: %s\n", profilePath)
+	fmt.Printf("catalog: %s\n", catalogFile)
 	fmt.Printf("auth: %s (from the secret store, passed in the environment)\n", envKeyName(inst.Name))
 	if bypassApprovals {
 		fmt.Println("approvals: --dangerously-bypass-approvals-and-sandbox (from [defaults] cdx_bypass_approvals)")

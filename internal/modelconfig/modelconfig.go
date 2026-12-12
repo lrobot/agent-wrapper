@@ -20,6 +20,7 @@ import (
 // ModelConfig is one instance's chosen models plus detected context windows.
 type ModelConfig struct {
 	Path    string
+	Catalog []string
 	Models  map[string]string
 	Context map[string]int64
 }
@@ -41,12 +42,14 @@ func LoadModelConfig(path string) (*ModelConfig, error) {
 	}
 
 	var raw struct {
+		Catalog []string          `toml:"catalog"`
 		Models  map[string]string `toml:"models"`
 		Context map[string]int64  `toml:"context"`
 	}
 	if _, err := toml.DecodeFile(path, &raw); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
+	cfg.Catalog = raw.Catalog
 	for k, v := range raw.Models {
 		cfg.Models[k] = v
 	}
@@ -68,10 +71,11 @@ func (c *ModelConfig) Window(modelID string) int64 { return c.Context[modelID] }
 // Save writes the TOML file.
 func (c *ModelConfig) Save() error {
 	type out struct {
-		Models  map[string]string `toml:"models"`
+		Catalog []string          `toml:"catalog,omitempty"`
+		Models  map[string]string `toml:"models,omitempty"`
 		Context map[string]int64  `toml:"context,omitempty"`
 	}
-	payload := out{Models: c.Models}
+	payload := out{Models: c.Models, Catalog: c.Catalog}
 	if len(c.Context) > 0 {
 		payload.Context = c.Context
 	}
@@ -131,4 +135,12 @@ func migrateYAMLConfig(yamlPath, tomlPath string, cfg *ModelConfig) error {
 	// than leaving a stale one that is no longer read.
 	fmt.Printf("migrated %s -> %s (the .yaml file is no longer read)\n", yamlPath, tomlPath)
 	return nil
+}
+
+// CodexCatalog also accepts the old single-model selection without rewriting it.
+func (c *ModelConfig) CodexCatalog() []string {
+	if c.Catalog == nil && c.Get("model") != "" {
+		return []string{c.Get("model")}
+	}
+	return c.Catalog
 }

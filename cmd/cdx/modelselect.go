@@ -1,66 +1,86 @@
-// cdx's model selection pass: one model for the whole session.
-//
-// Codex takes a single -m model rather than a per-slot family, so the picker runs
-// once and the choice lands in cdx.<instance>.toml.
 package main
 
 import (
 	"fmt"
+	"os"
+	"strings"
+	"unicode"
 
 	"github.com/lrobot/cld/internal/instances"
 	"github.com/lrobot/cld/internal/modelconfig"
-	"github.com/lrobot/cld/internal/paths"
 	"github.com/lrobot/cld/internal/picker"
 	"github.com/lrobot/cld/internal/secret"
 )
 
-// RunModelSelect performs one selection pass for an instance.
 func RunModelSelect(inst *instances.Instance, cfgPath string) error {
-	fmt.Printf("=== Model select for instance: %s (type: %s) ===\n", inst.Name, inst.TypeName)
-
+	if !picker.IsTerminal(os.Stdin) {
+		return fmt.Errorf("model selection needs an interactive terminal; run cdx %s _modelselect directly", inst.Name)
+	}
 	sec := secret.Get(inst.SecretKeyName)
-	models, source, warn := picker.FetchModels(inst, sec.Value)
-	if warn != "" {
-		fmt.Printf("(%s)\n", warn)
+	if sec.Value == "" {
+		return fmt.Errorf("no API key for instance %q: %s", inst.Name, sec.Reason)
 	}
-	if len(models) == 0 {
-		return fmt.Errorf("no models available for instance %q (live query failed and no static list is defined)", inst.Name)
-	}
-	fmt.Printf("Available models for %s (source: %s, %d total):\n", inst.Name, source, len(models))
+	return selectCatalog(inst, cfgPath, sec.Value, picker.PickMany)
+}
 
-	existing, err := modelconfig.LoadModelConfig(cfgPath)
+func selectCatalog(inst *instances.Instance, cfgPath, key string, pick func([]picker.Model, []string) ([]string, error)) error {
+	if inst.ModelsURL == "" {
+		return fmt.Errorf("no /models URL configured for instance %q", inst.Name)
+	}
+	live, err := picker.FetchLive(inst.ModelsURL, key)
+	if err != nil {
+		return fmt.Errorf("query /models for %q: %w", inst.Name, err)
+	}
+	var options []picker.Model
+	byID := map[string]picker.Model{}
+	for _, m := range live {
+		if !validID(m.ID) {
+			continue
+		}
+		if _, duplicate := byID[m.ID]; !duplicate {
+			options = append(options, m)
+			byID[m.ID] = m
+		}
+	}
+	if len(options) == 0 {
+		return fmt.Errorf("/models returned no selectable models for instance %q", inst.Name)
+	}
+	cfg, err := modelconfig.LoadModelConfig(cfgPath)
 	if err != nil {
 		return err
 	}
-	if paths.FileExists(cfgPath) {
-		fmt.Printf("Loaded existing config: %s (press Enter to keep the current value)\n", cfgPath)
-	}
-
-	current := existing.Get("model")
-	pick, err := picker.Pick("model", models, current)
+	fmt.Printf("Select from %d live models for %s. The first selected model is the startup default.\n", len(options), inst.Name)
+	chosen, err := pick(options, cfg.CodexCatalog())
 	if err != nil {
 		return err
 	}
-	if pick == "" {
-		pick = current
+	if len(chosen) == 0 {
+		if len(cfg.CodexCatalog()) == 0 {
+			return fmt.Errorf("no models selected; nothing saved")
+		}
+		fmt.Println("Catalog unchanged.")
+		return nil
 	}
-	if pick == "" {
-		pick = models[0].ID
-	}
-
-	chosen := map[string]string{"model": pick}
 	ctx := map[string]int64{}
-	if window := picker.ResolveContext(inst, pick, picker.Model{ID: pick}); window > 0 {
-		ctx[pick] = window
+	seen := map[string]bool{}
+	for _, id := range chosen {
+		m, ok := byID[id]
+		if !ok || seen[id] {
+			return fmt.Errorf("invalid catalog selection %q", id)
+		}
+		seen[id] = true
+		if w := picker.ResolveContext(inst, id, m); w > 0 {
+			ctx[id] = w
+		}
 	}
-
-	cfg := &modelconfig.ModelConfig{Path: cfgPath, Models: chosen, Context: ctx}
+	cfg = &modelconfig.ModelConfig{Path: cfgPath, Catalog: chosen, Context: ctx}
 	if err := cfg.Save(); err != nil {
 		return err
 	}
-	fmt.Printf("\nSaved: %s\n", cfgPath)
-	if window := ctx[pick]; window > 0 {
-		fmt.Printf("Detected context window: %s -> %d\n", pick, window)
-	}
+	fmt.Printf("Saved %d models to %s (default: %s).\n", len(chosen), cfgPath, chosen[0])
 	return nil
+}
+
+func validID(id string) bool {
+	return id != "" && strings.TrimSpace(id) == id && strings.IndexFunc(id, unicode.IsControl) < 0
 }
