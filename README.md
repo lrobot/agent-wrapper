@@ -193,7 +193,23 @@ Windows 上只警告并运行原始 `claude`。
 mise run check          # go vet + go test
 mise run build 0.1.0    # 六平台产物到 dist/
 mise run release 0.1.0  # 构建 + tag + 推送 + gh release create
+mise run install-local  # 编译本机 + 安装 + 重新生成补全
 ```
+
+### 补全脚本
+
+补全文件里嵌的是 `cld --list`，属于生成物。升级过 cld 后如果只换了二进制、
+没重生成这两个文件，补全仍会调用已删除的旧子命令而静默失效。所以
+`install-local` 会顺带跑：
+
+```bash
+./scripts/install-completion.sh
+```
+
+默认写入 `~/.local/share/bash-completion/completions/cld` 和
+`/usr/local/share/zsh/site-functions/_cld`；`/usr/local` 不可写时 zsh 改落到
+`~/.zsh/completions/_cld`。可用 `CLD_BIN`、`BASH_COMPLETION_DIR`、
+`ZSH_COMPLETION_DIR` 覆盖。
 
 资产命名 `cld-<os>-<arch>[.exe]`，正是 mise `github:` 后端自动打分的格式。
 

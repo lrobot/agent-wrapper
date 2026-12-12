@@ -17,8 +17,11 @@ run = [
 ]
 
 [tasks.install-local]
-description = "Build for the host platform and install to ~/.local/bin/cld"
+description = "Build for the host platform, install to ~/.local/bin/cld, refresh completion"
 run = """
 mkdir -p "$HOME/.local/bin"
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" -o "$HOME/.local/bin/cld" .
+# The completion scripts embed `cld --list`, so a stale copy keeps calling a
+# subcommand that no longer exists. Regenerate them with every install.
+./scripts/install-completion.sh
 """
