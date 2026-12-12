@@ -1,4 +1,5 @@
-// launch.go: build the child environment and exec the real claude binary.
+// cld's launch layer: build the child environment and exec the real claude
+// binary.
 package main
 
 import (
@@ -9,6 +10,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/lrobot/cld/internal/execx"
+	"github.com/lrobot/cld/internal/instances"
+	"github.com/lrobot/cld/internal/paths"
 )
 
 // modelVars are the Claude Code env slots cld manages. Order matters only for
@@ -73,24 +78,24 @@ func BuildEnv(overrides map[string]*string) []string {
 // real binary regardless of PATH order.
 func ResolveClaudeBinary() (string, error) {
 	if v := strings.TrimSpace(os.Getenv("CLD_CLAUDE_BIN")); v != "" {
-		if fileExists(v) {
+		if paths.FileExists(v) {
 			return v, nil
 		}
 		return "", fmt.Errorf("CLD_CLAUDE_BIN points at a missing file: %s", v)
 	}
 
-	if mise := findInPath("mise"); mise != "" {
+	if mise := paths.FindInPath("mise"); mise != "" {
 		cmd := exec.Command(mise, "which", "claude")
 		cmd.Stderr = nil
 		if out, err := cmd.Output(); err == nil {
 			candidate := strings.TrimSpace(string(out))
-			if candidate != "" && fileExists(candidate) {
+			if candidate != "" && paths.FileExists(candidate) {
 				return candidate, nil
 			}
 		}
 	}
 
-	if found := findInPath("claude"); found != "" {
+	if found := paths.FindInPath("claude"); found != "" {
 		return found, nil
 	}
 	return "", errors.New("claude binary not found; install Claude Code or set CLD_CLAUDE_BIN")
@@ -109,7 +114,7 @@ func ClaudeConfigDir() string {
 // exec has no direct equivalent.
 func Launch(bin string, args []string, env []string) error {
 	if runtime.GOOS != "windows" {
-		return syscallExec(bin, args, env)
+		return execx.SyscallExec(bin, args, env)
 	}
 	cmd := exec.Command(bin, args...)
 	cmd.Env = env
@@ -123,7 +128,7 @@ func Launch(bin string, args []string, env []string) error {
 //
 // Exactly one of ANTHROPIC_AUTH_TOKEN / ANTHROPIC_API_KEY is set and the other
 // is explicitly cleared: claude warns if it inherits both.
-func InstanceEnv(inst *Instance, apiKey, baseURL string) map[string]*string {
+func InstanceEnv(inst *instances.Instance, apiKey, baseURL string) map[string]*string {
 	env := map[string]*string{
 		"ANTHROPIC_BASE_URL":             strPtr(baseURL),
 		"ANTHROPIC_AUTH_TOKEN":           nil,

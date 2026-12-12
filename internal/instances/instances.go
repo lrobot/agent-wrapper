@@ -1,11 +1,11 @@
-// Package main: cld, a Claude Code launcher that points the CLI at a
-// configured gateway.
+// Package instances reads ~/.agent_instances.toml and resolves each entry through
+// its provider type into concrete endpoints.
 //
-// The behaviour mirrors the original TypeScript launcher: pick an instance from
-// ~/.agent_instances.toml, resolve its secret, inject ANTHROPIC_* into the
-// environment, then exec the real `claude` binary. Everything is in-process, so
-// `yq` is no longer required.
-package main
+// It is deliberately launcher-neutral: cld and cdx share the file with Pi, and
+// each launcher declares which opt-in flag makes an entry visible to it. The
+// visibility gate runs before any per-entry validation, so an entry that never
+// opted in cannot produce a diagnostic even when its type is unusable.
+package instances
 
 import (
 	"fmt"
@@ -17,6 +17,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/lrobot/cld/internal/paths"
 )
 
 // Wire is one transport a provider type can expose.
@@ -69,15 +71,17 @@ type Instance struct {
 	BaseURL       string
 	AnthropicBase string
 	SecretKeyName string
-	// Enabled mirrors cld_enable. The field is opt-in: an instance that does not
-	// say cld_enable = true is invisible to cld, so sharing one instance file
-	// with Pi cannot accidentally hand a gateway to the launcher.
-	Enabled     bool
-	Wires       []Wire
-	PrimaryWire Wire
-	// Wires explicitly includes only enabled transports; AnthropicWire reports
-	// the concrete endpoint the launcher must use.
+	// CldEnabled/CodexEnabled mirror the two opt-in flags. Both are recorded so
+	// a launcher can explain a name it refuses, without re-deriving the gate.
+	CldEnabled   bool
+	CodexEnabled bool
+	Wires        []Wire
+	PrimaryWire  Wire
+	// Wires explicitly includes only enabled transports. AnthropicWire and
+	// ResponsesWire report the concrete endpoints cld and cdx respectively need;
+	// empty means the instance does not enable that wire.
 	AnthropicWire string
+	ResponsesWire string
 	Auth          string
 	ModelsURL     string
 	ModelsInclude []string
@@ -89,12 +93,15 @@ type Instance struct {
 
 // raw TOML shapes -----------------------------------------------------------
 
-type rawProviderTypes struct {
+// RawProviderTypes is the exported shape of provider-types.toml, used by tests
+// and by callers that build a table in memory.
+type RawProviderTypes struct {
 	Version       int                        `toml:"version"`
-	ProviderTypes map[string]rawProviderType `toml:"provider_types"`
+	ProviderTypes map[string]RawProviderType `toml:"provider_types"`
 }
 
-type rawProviderType struct {
+// RawProviderType is one entry of RawProviderTypes.
+type RawProviderType struct {
 	Anthropic      string            `toml:"anthropic"`
 	Chat           string            `toml:"chat"`
 	Responses      string            `toml:"responses"`
@@ -106,20 +113,21 @@ type rawProviderType struct {
 
 type rawInstancesDoc struct {
 	Version   int                    `toml:"version"`
-	Instances map[string]rawInstance `toml:"instances"`
+	Instances map[string]RawInstance `toml:"instances"`
 }
 
-type rawInstance struct {
+type RawInstance struct {
 	Type          string `toml:"type"`
 	BaseURL       string `toml:"base_url"`
 	AnthropicBase string `toml:"anthropic_base"`
 	SecretKeyName string `toml:"secret_key_name"`
 	ProviderName  string `toml:"provider_name"`
-	// CldEnable opts this instance in to the launcher. Absent means disabled:
-	// the instance file is shared with Pi, so visibility in cld has to be
-	// stated rather than inherited. pi_profile is deliberately not parsed any
-	// more - cld no longer filters by profile.
+	// CldEnable and CodexEnable opt this instance in to a specific launcher.
+	// Absent means disabled: the instance file is shared with Pi, so visibility
+	// has to be stated rather than inherited. pi_profile is deliberately not
+	// parsed - the launchers no longer filter by profile.
 	CldEnable     *bool               `toml:"cld_enable"`
+	CodexEnable   *bool               `toml:"codex_enable"`
 	Wires         []string            `toml:"wires"`
 	PrimaryWire   string              `toml:"primary_wire"`
 	ModelsInclude []string            `toml:"models_include"`
@@ -129,11 +137,12 @@ type rawInstance struct {
 	// Auth overrides the type default for this instance. The TS config carried
 	// this as secret_use_as_auth_token; some gateways need Bearer instead.
 	Auth     string                 `toml:"auth"`
-	Override map[string]rawOverride `toml:"override"`
+	Override map[string]RawOverride `toml:"override"`
 }
 
 // rawOverride mirrors the v3 per-wire override table.
-type rawOverride struct {
+// RawOverride mirrors the v3 per-wire override table.
+type RawOverride struct {
 	BaseURL string `toml:"base_url"`
 	Auth    string `toml:"auth"`
 }
@@ -149,21 +158,13 @@ type rawModel struct {
 
 // paths ---------------------------------------------------------------------
 
-// envOr resolves an override, then a default.
-func envOr(key, fallback string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return fallback
-}
-
 // InstancesPath locates the instance file. AGENT_INSTANCES_CONFIG wins, then the
 // legacy AGENT_INSTANCES_YAML, then the home dotfile (toml before yaml).
 func InstancesPath() (string, error) {
-	if v := envOr("AGENT_INSTANCES_CONFIG", ""); v != "" {
+	if v := paths.EnvOr("AGENT_INSTANCES_CONFIG", ""); v != "" {
 		return v, nil
 	}
-	if v := envOr("AGENT_INSTANCES_YAML", ""); v != "" {
+	if v := paths.EnvOr("AGENT_INSTANCES_YAML", ""); v != "" {
 		return v, nil
 	}
 	home, err := os.UserHomeDir()
@@ -172,8 +173,8 @@ func InstancesPath() (string, error) {
 	}
 	tomlPath := filepath.Join(home, ".agent_instances.toml")
 	yamlPath := filepath.Join(home, ".agent_instances.yaml")
-	tomlExists := fileExists(tomlPath)
-	yamlExists := fileExists(yamlPath)
+	tomlExists := paths.FileExists(tomlPath)
+	yamlExists := paths.FileExists(yamlPath)
 	switch {
 	case tomlExists && yamlExists:
 		return "", fmt.Errorf("ambiguous configuration: both %s and %s exist; set AGENT_INSTANCES_CONFIG or remove one", tomlPath, yamlPath)
@@ -189,10 +190,10 @@ func InstancesPath() (string, error) {
 // TypesCandidates returns the provider type search path, in priority order.
 func TypesCandidates() []string {
 	var out []string
-	if v := envOr("AGENT_PROVIDER_TYPES", ""); v != "" {
+	if v := paths.EnvOr("AGENT_PROVIDER_TYPES", ""); v != "" {
 		out = append(out, v)
 	}
-	cache := envOr("XDG_CACHE_HOME", "")
+	cache := paths.EnvOr("XDG_CACHE_HOME", "")
 	if cache == "" {
 		if home, err := os.UserHomeDir(); err == nil {
 			cache = filepath.Join(home, ".cache")
@@ -204,11 +205,6 @@ func TypesCandidates() []string {
 	return out
 }
 
-func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
-}
-
 // parsing -------------------------------------------------------------------
 
 // LoadProviderTypes reads the first existing types file.
@@ -216,14 +212,14 @@ func LoadProviderTypes() (*ProviderTypes, string, error) {
 	var tried []string
 	for _, candidate := range TypesCandidates() {
 		tried = append(tried, candidate)
-		if !fileExists(candidate) {
+		if !paths.FileExists(candidate) {
 			continue
 		}
-		var raw rawProviderTypes
+		var raw RawProviderTypes
 		if _, err := toml.DecodeFile(candidate, &raw); err != nil {
 			return nil, candidate, fmt.Errorf("parse %s: %w", candidate, err)
 		}
-		doc, err := normalizeProviderTypes(raw)
+		doc, err := NormalizeProviderTypes(raw)
 		if err != nil {
 			return nil, candidate, fmt.Errorf("%s: %w", candidate, err)
 		}
@@ -232,7 +228,8 @@ func LoadProviderTypes() (*ProviderTypes, string, error) {
 	return nil, "", fmt.Errorf("no provider types file found (looked for %s)", strings.Join(tried, ", "))
 }
 
-func normalizeProviderTypes(raw rawProviderTypes) (*ProviderTypes, error) {
+// NormalizeProviderTypes validates and normalizes a raw types table.
+func NormalizeProviderTypes(raw RawProviderTypes) (*ProviderTypes, error) {
 	doc := &ProviderTypes{Version: raw.Version, Types: map[string]ProviderType{}}
 	if len(raw.ProviderTypes) == 0 {
 		return nil, fmt.Errorf("provider_types: no types defined")
@@ -340,17 +337,22 @@ type SkippedInstance struct {
 	Reason string
 }
 
-// LoadInstances parses the instance file and resolves the enabled entries through
-// their provider type, so callers get concrete endpoints.
+// LoadInstances parses the instance file and resolves the entries the launcher
+// opted in to, so callers get concrete endpoints.
+//
+// `visible` decides which raw entries belong to this launcher - cld checks
+// cld_enable, cdx checks codex_enable. It runs before anything else: an entry that
+// did not opt in is not parsed, not validated, and not mentioned, so a Pi-only
+// instance with a broken type stays silent.
 //
 // Only a missing, unreadable, or malformed file is fatal; a single unusable entry
 // is reported through InstanceSet.Broken instead.
-func LoadInstances(types *ProviderTypes) (*InstanceSet, error) {
+func LoadInstances(types *ProviderTypes, visible func(RawInstance) bool) (*InstanceSet, error) {
 	path, err := InstancesPath()
 	if err != nil {
 		return nil, err
 	}
-	if !fileExists(path) {
+	if !paths.FileExists(path) {
 		return nil, fmt.Errorf("instance file not found: %s", path)
 	}
 	if strings.HasSuffix(path, ".yaml") || strings.HasSuffix(path, ".yml") {
@@ -366,9 +368,9 @@ func LoadInstances(types *ProviderTypes) (*InstanceSet, error) {
 
 	set := &InstanceSet{Enabled: map[string]*Instance{}}
 	for name, r := range raw.Instances {
-		// Check the opt-in before anything else: a Pi-only entry is none of cld's
-		// business, so it must not be parsed, validated, or mentioned.
-		if r.CldEnable == nil || !*r.CldEnable {
+		// The opt-in gate runs before any validation: an entry this launcher was
+		// never asked to use must stay entirely invisible.
+		if !visible(r) {
 			set.Disabled = append(set.Disabled, name)
 			continue
 		}
@@ -384,7 +386,7 @@ func LoadInstances(types *ProviderTypes) (*InstanceSet, error) {
 	return set, nil
 }
 
-func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instance, error) {
+func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instance, error) {
 	pt, ok := types.Types[r.Type]
 	if !ok {
 		return nil, fmt.Errorf("instances.%s.type: unknown type %q", name, r.Type)
@@ -444,16 +446,24 @@ func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instanc
 			anthropicOn = true
 		}
 	}
-	if !anthropicOn {
-		return nil, fmt.Errorf("instances.%s: cld requires the anthropic wire to be enabled", name)
+	responsesOn := false
+	for _, w := range wires {
+		if w == WireResponses {
+			responsesOn = true
+		}
 	}
-	anthropicTemplate, ok := pt.WireTemplates[WireAnthropic]
-	if !ok {
-		return nil, fmt.Errorf("instances.%s: type %q has no anthropic template", name, r.Type)
+	if !anthropicOn && !responsesOn {
+		return nil, fmt.Errorf("instances.%s: needs the anthropic wire (cld) or the responses wire (cdx); neither is enabled", name)
 	}
 
-	auth := pt.AuthDefaults[WireAnthropic]
-	if ov, ok := r.Override["anthropic"]; ok && ov.Auth != "" {
+	// Auth is resolved against whichever wire this instance offers, preferring
+	// anthropic when both exist because that is what cld reads.
+	authWire := WireAnthropic
+	if !anthropicOn {
+		authWire = WireResponses
+	}
+	auth := pt.AuthDefaults[authWire]
+	if ov, ok := r.Override[string(authWire)]; ok && ov.Auth != "" {
 		auth = ov.Auth
 	}
 	if r.Auth != "" {
@@ -466,9 +476,28 @@ func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instanc
 		return nil, fmt.Errorf("instances.%s.auth: expected x-api-key or bearer", name)
 	}
 
-	anthropicWire := derive(anthropicTemplate, base, strings.TrimRight(r.AnthropicBase, "/"))
-	if ov, ok := r.Override["anthropic"]; ok && ov.BaseURL != "" {
-		anthropicWire = strings.TrimRight(ov.BaseURL, "/")
+	anthropicWire := ""
+	if anthropicOn {
+		tpl, ok := pt.WireTemplates[WireAnthropic]
+		if !ok {
+			return nil, fmt.Errorf("instances.%s: type %q has no anthropic template", name, r.Type)
+		}
+		anthropicWire = derive(tpl, base, strings.TrimRight(r.AnthropicBase, "/"))
+		if ov, ok := r.Override["anthropic"]; ok && ov.BaseURL != "" {
+			anthropicWire = strings.TrimRight(ov.BaseURL, "/")
+		}
+	}
+
+	responsesWire := ""
+	if responsesOn {
+		tpl, ok := pt.WireTemplates[WireResponses]
+		if !ok {
+			return nil, fmt.Errorf("instances.%s: type %q has no responses template", name, r.Type)
+		}
+		responsesWire = derive(tpl, base, strings.TrimRight(r.AnthropicBase, "/"))
+		if ov, ok := r.Override["responses"]; ok && ov.BaseURL != "" {
+			responsesWire = strings.TrimRight(ov.BaseURL, "/")
+		}
 	}
 
 	inst := &Instance{
@@ -477,12 +506,12 @@ func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instanc
 		BaseURL:       base,
 		AnthropicBase: strings.TrimRight(r.AnthropicBase, "/"),
 		SecretKeyName: firstNonEmpty(r.SecretKeyName, r.ProviderName),
-		// LoadInstances only resolves opted-in entries, so reaching this point
-		// already implies cld_enable = true.
-		Enabled:       true,
+		CldEnabled:    r.CldEnable != nil && *r.CldEnable,
+		CodexEnabled:  r.CodexEnable != nil && *r.CodexEnable,
 		Wires:         wires,
 		PrimaryWire:   primary,
 		AnthropicWire: anthropicWire,
+		ResponsesWire: responsesWire,
 		Auth:          auth,
 		ModelsInclude: r.ModelsInclude,
 		LegacyExclude: r.PIExclude,

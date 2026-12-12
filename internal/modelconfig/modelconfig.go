@@ -1,10 +1,10 @@
-// modelconfig.go: per-instance model selection, stored next to the binary as
-// cld.<instance>.toml.
+// Package modelconfig persists a per-instance model selection next to the
+// launcher binary as <prefix>.<instance>.toml.
 //
 // The TypeScript launcher wrote YAML. This build reads TOML and migrates an
-// existing cld.<instance>.yaml on first use, so an upgrade does not force a
+// existing <prefix>.<instance>.yaml on first use, so an upgrade does not force a
 // re-selection.
-package main
+package modelconfig
 
 import (
 	"fmt"
@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/lrobot/cld/internal/paths"
 )
 
 // ModelConfig is one instance's chosen models plus detected context windows.
@@ -27,9 +29,9 @@ type ModelConfig struct {
 func LoadModelConfig(path string) (*ModelConfig, error) {
 	cfg := &ModelConfig{Path: path, Models: map[string]string{}, Context: map[string]int64{}}
 
-	if !fileExists(path) {
+	if !paths.FileExists(path) {
 		yamlPath := strings.TrimSuffix(path, ".toml") + ".yaml"
-		if fileExists(yamlPath) {
+		if paths.FileExists(yamlPath) {
 			if err := migrateYAMLConfig(yamlPath, path, cfg); err != nil {
 				return nil, err
 			}

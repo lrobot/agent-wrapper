@@ -1,10 +1,10 @@
-// catalog.go: models.dev projection used only for capability/limit metadata.
+// Package catalog is the models.dev projection used for capability metadata.
 //
 // The catalog answers "how big is this model's window", which gateways often do
-// not publish. It is consulted lazily and cached beside the other cld state; a
-// failure is never fatal because the launcher can fall back to Claude's own
-// behaviour.
-package main
+// not publish. It is consulted lazily and cached beside the other launcher
+// state; a failure is never fatal because the caller can fall back to the
+// client's own behaviour.
+package catalog
 
 import (
 	"encoding/json"
@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/lrobot/cld/internal/limits"
 )
 
 // Catalog maps a model id to the limits reported across vendors.
@@ -56,11 +58,11 @@ func loadCatalogUncached() (*Catalog, error) {
 	if url == "" {
 		return nil, nil
 	}
-	req, err := newJSONRequest(url, "")
+	req, err := limits.NewJSONRequest(url, "")
 	if err != nil {
 		return nil, err
 	}
-	body, err := doRequest(req)
+	body, err := limits.DoRequest(req)
 	if err != nil {
 		return nil, err
 	}

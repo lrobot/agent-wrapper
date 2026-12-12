@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-compile cld for every supported platform.
+# Cross-compile cld and cdx for every supported platform.
 #
 # Go cross-compiles from any host with two environment variables and needs no
 # extra toolchain: CGO is disabled, so the result is a static single binary.
@@ -42,13 +42,17 @@ for suffix in "${TARGETS[@]}"; do
   export GOARCH="$goarch"
   export CGO_ENABLED=0
 
-  out="$OUT/cld-$suffix"
-  [ "$GOOS" = "windows" ] && out="$out.exe"
+  ext=""
+  [ "$GOOS" = "windows" ] && ext=".exe"
 
-  printf '==> %s (%s/%s)\n' "$out" "$GOOS" "$GOARCH"
-  go build -trimpath \
-    -ldflags "-s -w -X main.version=$VERSION" \
-    -o "$out" .
+  # Both launchers ship from this repository and share a version.
+  for name in cld cdx; do
+    out="$OUT/$name-$suffix$ext"
+    printf '==> %s (%s/%s)\n' "$out" "$GOOS" "$GOARCH"
+    go build -trimpath \
+      -ldflags "-s -w -X main.version=$VERSION" \
+      -o "$out" "./cmd/$name"
+  done
 done
 
 printf '\n==> built %s\n' "$VERSION"

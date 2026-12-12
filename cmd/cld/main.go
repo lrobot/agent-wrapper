@@ -5,6 +5,12 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"github.com/lrobot/cld/internal/instances"
+	"github.com/lrobot/cld/internal/mirror"
+	"github.com/lrobot/cld/internal/modelconfig"
+	"github.com/lrobot/cld/internal/paths"
+	"github.com/lrobot/cld/internal/secret"
 )
 
 // version is injected at build time via -ldflags "-X main.version=...".
@@ -56,7 +62,7 @@ func run(argv []string) error {
 		}
 	}
 
-	instances, err := loadInstances()
+	set, err := loadInstances()
 	if err != nil {
 		// Official mode must keep working when config is broken or absent.
 		if len(argv) > 0 && !isKnownInstanceFallback(argv[0]) {
@@ -68,13 +74,13 @@ func run(argv []string) error {
 	// A first argument matching an enabled instance selects it; anything else
 	// passes through to claude unchanged.
 	if len(argv) > 0 {
-		if inst, ok := instances.Enabled[argv[0]]; ok {
+		if inst, ok := set.Enabled[argv[0]]; ok {
 			return runInstance(inst, argv[1:])
 		}
 		// A configured instance that is not enabled would otherwise fall through
 		// to official mode, where claude ignores the stray positional argument
 		// and talks to api.anthropic.com - the opposite of what was asked for.
-		if reason, configured := unavailableReason(argv[0], instances); configured {
+		if reason, configured := unavailableReason(argv[0], set); configured {
 			return fmt.Errorf("instance %q is not available to cld: %s", argv[0], reason)
 		}
 	}
@@ -91,19 +97,19 @@ func run(argv []string) error {
 // visibility but cannot serve Anthropic Messages is a genuine configuration
 // error and is reported on stderr.
 func listInstances() error {
-	instances, err := loadInstances()
+	set, err := loadInstances()
 	if err != nil {
 		return err
 	}
-	names := make([]string, 0, len(instances.Enabled))
-	for name := range instances.Enabled {
+	names := make([]string, 0, len(set.Enabled))
+	for name := range set.Enabled {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	for _, name := range names {
 		fmt.Println(name)
 	}
-	for _, b := range instances.Broken {
+	for _, b := range set.Broken {
 		fmt.Fprintf(os.Stderr, "cld: skipping instance %s: %s\n", b.Name, b.Reason)
 	}
 	return nil
@@ -117,18 +123,24 @@ func isKnownInstanceFallback(arg string) bool {
 
 // loadInstances reads the instance file through the provider types. The cld_enable
 // gate is applied inside LoadInstances, before any per-entry validation.
-func loadInstances() (*InstanceSet, error) {
-	types, _, err := LoadProviderTypes()
+func loadInstances() (*instances.InstanceSet, error) {
+	types, _, err := instances.LoadProviderTypes()
 	if err != nil {
 		return nil, err
 	}
-	return LoadInstances(types)
+	return instances.LoadInstances(types, cldVisible)
+}
+
+// cldVisible is the cld_enable gate. It is applied before any validation, so an
+// entry that never opted in cannot produce a diagnostic.
+func cldVisible(r instances.RawInstance) bool {
+	return r.CldEnable != nil && *r.CldEnable
 }
 
 // unavailableReason explains why a name in the instance file cannot be launched.
 // `configured` is false when the name is absent entirely, in which case the
 // caller keeps passing it through to claude.
-func unavailableReason(name string, set *InstanceSet) (string, bool) {
+func unavailableReason(name string, set *instances.InstanceSet) (string, bool) {
 	for _, b := range set.Broken {
 		if b.Name == name {
 			return b.Reason, true
@@ -148,7 +160,7 @@ func runOfficial(argv []string) error {
 	if err != nil {
 		return err
 	}
-	bin, err = MirrorClaudeBinary(bin)
+	bin, err = mirrorClaude(bin)
 	if err != nil {
 		return err
 	}
@@ -156,35 +168,35 @@ func runOfficial(argv []string) error {
 }
 
 // runInstance launches claude pointed at one instance.
-func runInstance(inst *Instance, argv []string) error {
+func runInstance(inst *instances.Instance, argv []string) error {
 	cfgPath := modelConfigPath(inst.Name)
 
 	if len(argv) > 0 && argv[0] == "_modelselect" {
 		return RunModelSelect(inst, cfgPath)
 	}
 
-	secret := GetSecret(inst.SecretKeyName)
-	if secret.Value == "" {
+	sec := secret.Get(inst.SecretKeyName)
+	if sec.Value == "" {
 		// Model selection still works without a key (it can use the static list),
 		// but launching cannot proceed.
-		if !fileExists(cfgPath) {
+		if !paths.FileExists(cfgPath) {
 			fmt.Printf("No model config found for instance %q, running first-time setup...\n", inst.Name)
 			if err := RunModelSelect(inst, cfgPath); err != nil {
 				return err
 			}
-			secret = GetSecret(inst.SecretKeyName)
+			sec = secret.Get(inst.SecretKeyName)
 		}
-		if secret.Value == "" {
-			return fmt.Errorf("no API key for instance %q: %s", inst.Name, secret.Reason)
+		if sec.Value == "" {
+			return fmt.Errorf("no API key for instance %q: %s\n%s", inst.Name, sec.Reason, secret.Hint(inst.SecretKeyName))
 		}
-	} else if !fileExists(cfgPath) {
+	} else if !paths.FileExists(cfgPath) {
 		fmt.Printf("No model config found for instance %q, running first-time setup...\n", inst.Name)
 		if err := RunModelSelect(inst, cfgPath); err != nil {
 			return err
 		}
 	}
 
-	cfg, err := LoadModelConfig(cfgPath)
+	cfg, err := modelconfig.LoadModelConfig(cfgPath)
 	if err != nil {
 		return err
 	}
@@ -192,7 +204,7 @@ func runInstance(inst *Instance, argv []string) error {
 		return fmt.Errorf("ANTHROPIC_MODEL not set in %s; run: cld %s _modelselect", cfgPath, inst.Name)
 	}
 
-	env := InstanceEnv(inst, secret.Value, inst.AnthropicWire)
+	env := InstanceEnv(inst, sec.Value, inst.AnthropicWire)
 	for _, name := range modelVars {
 		if value := cfg.Get(name); value != "" {
 			env[name] = strPtr(value)
@@ -210,7 +222,7 @@ func runInstance(inst *Instance, argv []string) error {
 	if err != nil {
 		return err
 	}
-	bin, err = MirrorClaudeBinary(bin)
+	bin, err = mirrorClaude(bin)
 	if err != nil {
 		return err
 	}
@@ -221,7 +233,7 @@ func runInstance(inst *Instance, argv []string) error {
 
 // reportInstance prints what the next process will use, so a misconfiguration is
 // visible before Claude starts.
-func reportInstance(inst *Instance, cfg *ModelConfig, env map[string]*string) {
+func reportInstance(inst *instances.Instance, cfg *modelconfig.ModelConfig, env map[string]*string) {
 	fmt.Printf("instance: %s  type: %s\n", inst.Name, inst.TypeName)
 	fmt.Printf("base_url: %s\n", inst.AnthropicWire)
 	if inst.Auth == "bearer" {
@@ -291,14 +303,11 @@ func isTerminal(f *os.File) bool {
 
 // modelConfigPath is where a per-instance model selection is stored.
 func modelConfigPath(instance string) string {
-	dir := ""
-	if dirs := binDirs(); len(dirs) > 0 {
-		dir = dirs[0]
-	}
+	dir := paths.BinDir()
 	if dir == "" {
 		dir = "."
 	}
-	return joinPath(dir, "cld."+instance+".toml")
+	return paths.Join(dir, "cld."+instance+".toml")
 }
 
 func joinPath(dir, name string) string {
@@ -306,4 +315,15 @@ func joinPath(dir, name string) string {
 		return dir + name
 	}
 	return dir + string(os.PathSeparator) + name
+}
+
+// mirrorClaude gives the claude binary the second name that keeps the gateway
+// connection off the process-name proxy rule.
+func mirrorClaude(bin string) (string, error) {
+	return mirror.Apply(bin, mirror.Options{
+		Name:        "cldbin",
+		OptOutEnv:   "CLD_NO_MIRROR",
+		PinEnv:      "CLD_CLAUDE_BIN",
+		FatalOnUnix: true,
+	})
 }

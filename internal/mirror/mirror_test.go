@@ -1,4 +1,4 @@
-package main
+package mirror
 
 import (
 	"errors"
@@ -8,7 +8,18 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/lrobot/cld/internal/paths"
 )
+
+// testOptions mirrors what cld asks for, so the shared mechanics are covered with
+// the same names cld uses in production.
+var testOptions = Options{
+	Name:        "cldbin",
+	OptOutEnv:   "CLD_NO_MIRROR",
+	PinEnv:      "CLD_CLAUDE_BIN",
+	FatalOnUnix: true,
+}
 
 // fakeBinary writes a small executable stand-in for the claude binary.
 func fakeBinary(t *testing.T, dir, name, content string) string {
@@ -44,14 +55,14 @@ func TestMirrorSkippedWhenDisabled(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "1")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	got, err := MirrorClaudeBinary(src)
+	got, err := Apply(src, testOptions)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got != src {
 		t.Errorf("returned %q, want the original %q", got, src)
 	}
-	if fileExists(filepath.Join(dir, "cldbin")) {
+	if paths.FileExists(filepath.Join(dir, "cldbin")) {
 		t.Error("CLD_NO_MIRROR still created a mirror")
 	}
 }
@@ -64,14 +75,14 @@ func TestMirrorSkippedWhenClaudeBinPinned(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", src)
 
-	got, err := MirrorClaudeBinary(src)
+	got, err := Apply(src, testOptions)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if got != src {
 		t.Errorf("returned %q, want the original %q", got, src)
 	}
-	if fileExists(filepath.Join(dir, "cldbin")) {
+	if paths.FileExists(filepath.Join(dir, "cldbin")) {
 		t.Error("CLD_CLAUDE_BIN set still created a mirror")
 	}
 }
@@ -84,7 +95,7 @@ func TestMirrorCreatesHardlinkBesideClaude(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	dst, err := MirrorClaudeBinary(src)
+	dst, err := Apply(src, testOptions)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -92,10 +103,10 @@ func TestMirrorCreatesHardlinkBesideClaude(t *testing.T) {
 	if dst != want {
 		t.Errorf("mirror at %q, want %q", dst, want)
 	}
-	if !fileExists(want) {
+	if !paths.FileExists(want) {
 		t.Fatal("mirror file missing")
 	}
-	if !sameFile(src, want) {
+	if !SameFile(src, want) {
 		t.Error("expected a hard link (same inode); got a copy")
 	}
 }
@@ -108,7 +119,7 @@ func TestMirrorIsIdempotent(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	if _, err := MirrorClaudeBinary(src); err != nil {
+	if _, err := Apply(src, testOptions); err != nil {
 		t.Fatalf("first call: %v", err)
 	}
 	before, err := os.Stat(filepath.Join(dir, "cldbin"))
@@ -116,7 +127,7 @@ func TestMirrorIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := MirrorClaudeBinary(src); err != nil {
+	if _, err := Apply(src, testOptions); err != nil {
 		t.Fatalf("second call: %v", err)
 	}
 	after, err := os.Stat(filepath.Join(dir, "cldbin"))
@@ -136,7 +147,7 @@ func TestMirrorRefreshesWhenSourceIsReplaced(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	if _, err := MirrorClaudeBinary(src); err != nil {
+	if _, err := Apply(src, testOptions); err != nil {
 		t.Fatalf("first call: %v", err)
 	}
 
@@ -149,7 +160,7 @@ func TestMirrorRefreshesWhenSourceIsReplaced(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := MirrorClaudeBinary(src); err != nil {
+	if _, err := Apply(src, testOptions); err != nil {
 		t.Fatalf("second call: %v", err)
 	}
 	body, err := os.ReadFile(filepath.Join(dir, "cldbin"))
@@ -169,14 +180,14 @@ func TestMirrorFallsBackToCopy(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	linkFn = func(string, string) error { return errors.New("EXDEV: cross-device link") }
-	t.Cleanup(func() { linkFn = os.Link })
+	LinkFn = func(string, string) error { return errors.New("EXDEV: cross-device link") }
+	t.Cleanup(func() { LinkFn = os.Link })
 
-	dst, err := MirrorClaudeBinary(src)
+	dst, err := Apply(src, testOptions)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if sameFile(src, dst) {
+	if SameFile(src, dst) {
 		t.Error("expected a copy with its own inode, got a link")
 	}
 	body, err := os.ReadFile(dst)
@@ -215,7 +226,7 @@ func TestMirrorFallsBackToBinDirWhenClaudeDirIsReadOnly(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	dst, err := MirrorClaudeBinary(src)
+	dst, err := Apply(src, testOptions)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -223,7 +234,7 @@ func TestMirrorFallsBackToBinDirWhenClaudeDirIsReadOnly(t *testing.T) {
 	if dst != want {
 		t.Errorf("mirror at %q, want the fallback %q", dst, want)
 	}
-	if !fileExists(want) {
+	if !paths.FileExists(want) {
 		t.Fatal("no mirror at the fallback location")
 	}
 }
@@ -252,7 +263,7 @@ func TestMirrorFailsWhenNoLocationIsWritable(t *testing.T) {
 	t.Setenv("CLD_NO_MIRROR", "")
 	t.Setenv("CLD_CLAUDE_BIN", "")
 
-	_, err := MirrorClaudeBinary(src)
+	_, err := Apply(src, testOptions)
 	if err == nil {
 		t.Fatal("expected an error when neither location is writable")
 	}
@@ -275,7 +286,7 @@ func TestMirrorConcurrentCallsLeaveNoTempFiles(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := MirrorClaudeBinary(src)
+			_, err := Apply(src, testOptions)
 			errs <- err
 		}()
 	}
@@ -287,7 +298,7 @@ func TestMirrorConcurrentCallsLeaveNoTempFiles(t *testing.T) {
 		}
 	}
 
-	if !sameFile(src, filepath.Join(dir, "cldbin")) {
+	if !SameFile(src, filepath.Join(dir, "cldbin")) {
 		t.Error("mirror is not a link to the source after concurrent calls")
 	}
 	matches, err := filepath.Glob(filepath.Join(dir, "cldbin.tmp-*"))

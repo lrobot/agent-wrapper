@@ -1,6 +1,6 @@
-// modelselect.go (http + limits): the network and limit-resolution helpers used
-// by the interactive selector.
-package main
+// Package limits holds the network and limit-resolution helpers shared by the
+// interactive selector in both launchers.
+package limits
 
 import (
 	"encoding/json"
@@ -13,11 +13,14 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/lrobot/cld/internal/instances"
+	"github.com/lrobot/cld/internal/paths"
 )
 
 // newJSONRequest builds an authenticated GET. Both auth styles are attempted by
 // the caller via the returned request shape, because gateways differ.
-func newJSONRequest(url, apiKey string) (*http.Request, error) {
+func NewJSONRequest(url, apiKey string) (*http.Request, error) {
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -32,7 +35,7 @@ func newJSONRequest(url, apiKey string) (*http.Request, error) {
 }
 
 // doRequest performs the request with a bounded timeout.
-func doRequest(req *http.Request) ([]byte, error) {
+func DoRequest(req *http.Request) ([]byte, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -72,7 +75,7 @@ type limitsValues struct {
 // LoadModelLimits reads model_limits.toml next to the instance file.
 func LoadModelLimits() (*ModelLimits, error) {
 	path := modelLimitsPath()
-	if path == "" || !fileExists(path) {
+	if path == "" || !paths.FileExists(path) {
 		return &ModelLimits{ByProvider: map[string]limitsEntry{}}, nil
 	}
 	var raw map[string]limitsEntry
@@ -123,11 +126,11 @@ func modelLimitsPath() string {
 	// the types checkout (agent-tools keeps it there). Any hit is fine: the table
 	// is a lookup aid, not authority.
 	var candidates []string
-	candidates = append(candidates, filepath.Join(binDir(), "model_limits.toml"))
-	if instances, err := InstancesPath(); err == nil && instances != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(instances), "model_limits.toml"))
+	candidates = append(candidates, filepath.Join(paths.BinDir(), "model_limits.toml"))
+	if instPath, err := instances.InstancesPath(); err == nil && instPath != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(instPath), "model_limits.toml"))
 	}
-	for _, typesPath := range TypesCandidates() {
+	for _, typesPath := range instances.TypesCandidates() {
 		dir := filepath.Dir(typesPath)
 		candidates = append(candidates,
 			filepath.Join(dir, "model_limits.toml"),
@@ -136,7 +139,7 @@ func modelLimitsPath() string {
 		)
 	}
 	for _, candidate := range candidates {
-		if fileExists(candidate) {
+		if paths.FileExists(candidate) {
 			return candidate
 		}
 	}
