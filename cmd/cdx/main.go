@@ -83,7 +83,7 @@ func run(argv []string) error {
 
 	if len(argv) > 0 {
 		if inst, ok := set.Enabled[argv[0]]; ok {
-			return runInstance(inst, argv[1:])
+			return runInstance(inst, set.Defaults, argv[1:])
 		}
 		if reason, configured := unavailableReason(argv[0], set); configured {
 			return fmt.Errorf("instance %q is not available to cdx: %s", argv[0], reason)
@@ -186,7 +186,7 @@ func runOfficial(argv []string) error {
 }
 
 // runInstance launches codex through one instance.
-func runInstance(inst *instances.Instance, argv []string) error {
+func runInstance(inst *instances.Instance, def instances.Defaults, argv []string) error {
 	cfgPath := modelConfigPath(inst.Name)
 
 	if len(argv) > 0 && argv[0] == "_modelselect" {
@@ -234,22 +234,41 @@ func runInstance(inst *instances.Instance, argv []string) error {
 	}
 
 	env := map[string]*string{envKeyName(inst.Name): strPtr(sec.Value)}
-	reportInstance(inst, model, profilePath)
-	return Launch(bin, append([]string{"-p", profile}, argv...), BuildEnv(env))
+
+	args := buildLaunchArgs(profile, def.CdxBypassApprovals, argv)
+
+	reportInstance(inst, model, profilePath, def.CdxBypassApprovals)
+	return Launch(bin, args, BuildEnv(env))
 }
 
 // reportInstance prints what the next process will use, so a misconfiguration is
 // visible before codex starts.
-func reportInstance(inst *instances.Instance, model, profilePath string) {
+func reportInstance(inst *instances.Instance, model, profilePath string, bypassApprovals bool) {
 	fmt.Printf("instance: %s  type: %s\n", inst.Name, inst.TypeName)
 	fmt.Printf("base_url: %s\n", inst.ResponsesWire)
 	fmt.Printf("wire_api: responses\n")
 	fmt.Printf("model: %s\n", model)
 	fmt.Printf("profile: %s\n", profilePath)
 	fmt.Printf("auth: %s (from the secret store, passed in the environment)\n", envKeyName(inst.Name))
+	if bypassApprovals {
+		fmt.Println("approvals: --dangerously-bypass-approvals-and-sandbox (from [defaults] cdx_bypass_approvals)")
+	}
 }
 
 func strPtr(s string) *string { return &s }
+
+// buildLaunchArgs assembles the codex command line.
+//
+// The bypass flag appears only when [defaults] cdx_bypass_approvals = true: it
+// drops the sandbox as well as the prompts, so it is never implied by cld's
+// setting.
+func buildLaunchArgs(profile string, bypassApprovals bool, argv []string) []string {
+	args := []string{"-p", profile}
+	if bypassApprovals {
+		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	}
+	return append(args, argv...)
+}
 
 // mirrorCodex gives the codex binary the second name that keeps the gateway
 // connection off the process-name proxy rule.

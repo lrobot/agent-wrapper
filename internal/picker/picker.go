@@ -21,17 +21,6 @@ import (
 	"github.com/lrobot/cld/internal/paths"
 )
 
-// IsTerminal reports whether f is an interactive terminal. A character device
-// whose mode has the CharDevice bit set is the portable approximation without
-// pulling in a dependency.
-func IsTerminal(f *os.File) bool {
-	info, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	return info.Mode()&os.ModeCharDevice != 0
-}
-
 // Model is one entry from a gateway /models response.
 type Model struct {
 	ID            string

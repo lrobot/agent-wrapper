@@ -198,3 +198,33 @@ func TestProfilePathHonoursCodexHome(t *testing.T) {
 		t.Errorf("profilePath = %q, want %q", got, want)
 	}
 }
+
+// The bypass flag is appended only when [defaults] asks for it, and it must not
+// disturb the -p selector or the user's own arguments.
+func TestLaunchArgsBypassGate(t *testing.T) {
+	cases := []struct {
+		name    string
+		bypass  bool
+		user    []string
+		wantHas bool
+	}{
+		{"off by default", false, nil, false},
+		{"on when configured", true, nil, true},
+		{"user args still forwarded", true, []string{"--model", "x"}, true},
+	}
+	for _, c := range cases {
+		args := buildLaunchArgs("cdx-gzlangze", c.bypass, c.user)
+		joined := strings.Join(args, " ")
+		if got := strings.Contains(joined, "--dangerously-bypass-approvals-and-sandbox"); got != c.wantHas {
+			t.Errorf("%s: bypass present = %v, want %v (%v)", c.name, got, c.wantHas, args)
+		}
+		if args[0] != "-p" || args[1] != "cdx-gzlangze" {
+			t.Errorf("%s: profile selector moved: %v", c.name, args)
+		}
+		for _, u := range c.user {
+			if !strings.Contains(joined, u) {
+				t.Errorf("%s: user arg %q dropped: %v", c.name, u, args)
+			}
+		}
+	}
+}

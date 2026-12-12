@@ -64,6 +64,11 @@ cld gzlangze --resume
 `~/.agent_instances.toml`（`version = 3`）：
 
 ```toml
+version = 3
+
+[defaults]
+cld_skip_permissions = true
+
 [instances.gzlangze]
 type = "tm"
 base_url = "https://token.gzlangze.cn"
@@ -107,6 +112,15 @@ mise run sync-ai-info
 ```
 
 旧的 `cld.<instance>.yaml` 会在首次读取时自动迁移（原文件保留但不再读取）。
+
+### 全局 [defaults]
+
+实例文件顶层的 `[defaults]` 表承载跨实例的开关，目前只有两个权限相关键：
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `cld_skip_permissions` | false | cld 追加 `--dangerously-skip-permissions` |
+| `cdx_bypass_approvals` | false | cdx 追加 `--dangerously-bypass-approvals-and-sandbox` |
 
 ### 实例可见性
 
@@ -268,11 +282,23 @@ requires_openai_auth = false
 
 首次启动会自动进入选择；`cdx <instance> _modelselect` 强制重选。
 
-### 与 cld 的安全差异
+### 权限参数由 [defaults] 控制
 
-`cld` 会强制追加 `--dangerously-skip-permissions`。codex 的对应参数是
-`--dangerously-bypass-approvals-and-sandbox`，**它会连沙箱一起跳过**，因此 cdx
-**不追加任何默认参数**，需要时由你自己传。
+两个 launcher 都**不再硬编码**危险参数，改由实例文件的顶层 `[defaults]` 表决定：
+
+```toml
+version = 3
+
+[defaults]
+cld_skip_permissions = true    # cld 追加 --dangerously-skip-permissions
+cdx_bypass_approvals = false   # cdx 追加 --dangerously-bypass-approvals-and-sandbox
+```
+
+两个键**都默认关闭**，且互相独立。之所以不合并成一个键：cdx 的
+`--dangerously-bypass-approvals-and-sandbox` **会连沙箱一起跳过**，危害明显大于
+cld 的 `--dangerously-skip-permissions`，不应该因为开了一个就顺带开另一个。
+
+键缺失等同 false，`cld_skip_permissions = false` 与不写效果相同。
 
 ### cdxbin 镜像
 

@@ -75,7 +75,7 @@ func run(argv []string) error {
 	// passes through to claude unchanged.
 	if len(argv) > 0 {
 		if inst, ok := set.Enabled[argv[0]]; ok {
-			return runInstance(inst, argv[1:])
+			return runInstance(inst, set.Defaults, argv[1:])
 		}
 		// A configured instance that is not enabled would otherwise fall through
 		// to official mode, where claude ignores the stray positional argument
@@ -168,7 +168,7 @@ func runOfficial(argv []string) error {
 }
 
 // runInstance launches claude pointed at one instance.
-func runInstance(inst *instances.Instance, argv []string) error {
+func runInstance(inst *instances.Instance, def instances.Defaults, argv []string) error {
 	cfgPath := modelConfigPath(inst.Name)
 
 	if len(argv) > 0 && argv[0] == "_modelselect" {
@@ -227,13 +227,15 @@ func runInstance(inst *instances.Instance, argv []string) error {
 		return err
 	}
 
-	reportInstance(inst, cfg, env)
-	return Launch(bin, append([]string{"--dangerously-skip-permissions"}, argv...), BuildEnv(env))
+	args := buildLaunchArgs(def.CldSkipPermissions, argv)
+
+	reportInstance(inst, cfg, env, def.CldSkipPermissions)
+	return Launch(bin, args, BuildEnv(env))
 }
 
 // reportInstance prints what the next process will use, so a misconfiguration is
 // visible before Claude starts.
-func reportInstance(inst *instances.Instance, cfg *modelconfig.ModelConfig, env map[string]*string) {
+func reportInstance(inst *instances.Instance, cfg *modelconfig.ModelConfig, env map[string]*string, skipPermissions bool) {
 	fmt.Printf("instance: %s  type: %s\n", inst.Name, inst.TypeName)
 	fmt.Printf("base_url: %s\n", inst.AnthropicWire)
 	if inst.Auth == "bearer" {
@@ -246,6 +248,9 @@ func reportInstance(inst *instances.Instance, cfg *modelconfig.ModelConfig, env 
 		if v := cfg.Get(name); v != "" {
 			fmt.Printf("  %s=%s\n", name, v)
 		}
+	}
+	if skipPermissions {
+		fmt.Println("permissions: --dangerously-skip-permissions (from [defaults] cld_skip_permissions)")
 	}
 	if v := env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"]; v != nil {
 		fmt.Printf("context: CLAUDE_CODE_MAX_CONTEXT_TOKENS=%s\n", *v)
@@ -326,4 +331,15 @@ func mirrorClaude(bin string) (string, error) {
 		PinEnv:      "CLD_CLAUDE_BIN",
 		FatalOnUnix: true,
 	})
+}
+
+// buildLaunchArgs assembles the claude command line.
+//
+// The skip-permissions flag appears only when [defaults] cld_skip_permissions is
+// true; otherwise claude keeps asking for approval.
+func buildLaunchArgs(skipPermissions bool, argv []string) []string {
+	if skipPermissions {
+		return append([]string{"--dangerously-skip-permissions"}, argv...)
+	}
+	return argv
 }

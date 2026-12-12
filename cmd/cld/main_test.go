@@ -327,3 +327,25 @@ wires = [ "anthropic" ]
 		t.Errorf("stderr = %q, want empty when instances simply opted out", stderr)
 	}
 }
+
+// The skip-permissions flag is prepended only when [defaults] asks for it; the
+// user's own arguments keep their order either way.
+func TestBuildLaunchArgsSkipPermissionsGate(t *testing.T) {
+	cases := []struct {
+		name string
+		skip bool
+		user []string
+		want []string
+	}{
+		{"off by default", false, nil, []string{}},
+		{"off keeps user args", false, []string{"--resume"}, []string{"--resume"}},
+		{"on prepends", true, nil, []string{"--dangerously-skip-permissions"}},
+		{"on keeps user args after", true, []string{"--resume"}, []string{"--dangerously-skip-permissions", "--resume"}},
+	}
+	for _, c := range cases {
+		got := buildLaunchArgs(c.skip, c.user)
+		if strings.Join(got, " ") != strings.Join(c.want, " ") {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+}

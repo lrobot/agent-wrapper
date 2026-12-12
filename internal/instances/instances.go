@@ -113,7 +113,26 @@ type RawProviderType struct {
 
 type rawInstancesDoc struct {
 	Version   int                    `toml:"version"`
+	Defaults  rawDefaults            `toml:"defaults"`
 	Instances map[string]RawInstance `toml:"instances"`
+}
+
+// rawDefaults is the file-level [defaults] table. Both keys are opt-in: an absent
+// key means "do not add the flag", so upgrading never silently loosens a
+// permission gate.
+type rawDefaults struct {
+	// CldSkipPermissions adds --dangerously-skip-permissions to cld launches.
+	CldSkipPermissions *bool `toml:"cld_skip_permissions"`
+	// CdxBypassApprovals adds --dangerously-bypass-approvals-and-sandbox to cdx
+	// launches. It skips the sandbox as well as the prompts, which is why it is a
+	// separate key rather than sharing cld's.
+	CdxBypassApprovals *bool `toml:"cdx_bypass_approvals"`
+}
+
+// Defaults is the resolved [defaults] table.
+type Defaults struct {
+	CldSkipPermissions bool
+	CdxBypassApprovals bool
 }
 
 type RawInstance struct {
@@ -327,6 +346,9 @@ type InstanceSet struct {
 	// Broken holds opted-in entries that failed to resolve. These are real
 	// configuration errors and do get reported.
 	Broken []SkippedInstance
+	// Defaults carries the file-level [defaults] table, already resolved to plain
+	// booleans so callers never deal with nil.
+	Defaults Defaults
 }
 
 // SkippedInstance records an opted-in entry the launcher could not use. Skipping
@@ -366,7 +388,13 @@ func LoadInstances(types *ProviderTypes, visible func(RawInstance) bool) (*Insta
 		return nil, fmt.Errorf("%s: version %d is not supported; this build reads version = 3", path, raw.Version)
 	}
 
-	set := &InstanceSet{Enabled: map[string]*Instance{}}
+	set := &InstanceSet{
+		Enabled: map[string]*Instance{},
+		Defaults: Defaults{
+			CldSkipPermissions: raw.Defaults.CldSkipPermissions != nil && *raw.Defaults.CldSkipPermissions,
+			CdxBypassApprovals: raw.Defaults.CdxBypassApprovals != nil && *raw.Defaults.CdxBypassApprovals,
+		},
+	}
 	for name, r := range raw.Instances {
 		// The opt-in gate runs before any validation: an entry this launcher was
 		// never asked to use must stay entirely invisible.

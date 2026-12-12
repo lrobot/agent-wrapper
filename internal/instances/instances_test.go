@@ -1,6 +1,8 @@
 package instances
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -301,5 +303,42 @@ func TestInvalidAuthRejected(t *testing.T) {
 	}, types)
 	if err == nil {
 		t.Fatal("expected invalid auth error")
+	}
+}
+
+// [defaults] is opt-in per key: an absent key must not enable a permission gate,
+// and the two flags stay independent because cdx's also drops the sandbox.
+func TestDefaultsOptIn(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want Defaults
+	}{
+		{"no defaults table", "", Defaults{}},
+		{"empty table", "[defaults]\n", Defaults{}},
+		{"cld only", "[defaults]\ncld_skip_permissions = true\n",
+			Defaults{CldSkipPermissions: true}},
+		{"cdx only", "[defaults]\ncdx_bypass_approvals = true\n",
+			Defaults{CdxBypassApprovals: true}},
+		{"both", "[defaults]\ncld_skip_permissions = true\ncdx_bypass_approvals = true\n",
+			Defaults{CldSkipPermissions: true, CdxBypassApprovals: true}},
+		{"explicit false", "[defaults]\ncld_skip_permissions = false\ncdx_bypass_approvals = false\n",
+			Defaults{}},
+	}
+	for _, c := range cases {
+		p := filepath.Join(t.TempDir(), "instances.toml")
+		body := "version = 3\n" + c.body + "\n[instances.x]\ntype = \"tm\"\nbase_url = \"https://a.test\"\nsecret_key_name = \"s\"\ncld_enable = true\nwires = [ \"anthropic\" ]\n"
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGENT_INSTANCES_CONFIG", p)
+
+		set, err := LoadInstances(testTypes(t), func(r RawInstance) bool { return r.CldEnable != nil && *r.CldEnable })
+		if err != nil {
+			t.Fatalf("%s: LoadInstances: %v", c.name, err)
+		}
+		if set.Defaults != c.want {
+			t.Errorf("%s: Defaults = %+v, want %+v", c.name, set.Defaults, c.want)
+		}
 	}
 }
