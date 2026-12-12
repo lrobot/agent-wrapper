@@ -64,7 +64,8 @@ func BuildEnv(overrides map[string]*string) []string {
 	return out
 }
 
-// ResolveClaudeBinary finds the real claude executable.
+// ResolveClaudeBinary finds the real claude executable. It only resolves a path;
+// turning that path into a proxy-proof name is MirrorClaudeBinary's job (mirror.go).
 //
 // A plain PATH scan is not enough on Windows or under mise: the shims directory
 // holds a generic dispatcher that decides what to run by its own filename, so

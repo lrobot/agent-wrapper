@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -68,9 +69,12 @@ type Instance struct {
 	BaseURL       string
 	AnthropicBase string
 	SecretKeyName string
-	Profiles      []string
-	Wires         []Wire
-	PrimaryWire   Wire
+	// Enabled mirrors cld_enable. The field is opt-in: an instance that does not
+	// say cld_enable = true is invisible to cld, so sharing one instance file
+	// with Pi cannot accidentally hand a gateway to the launcher.
+	Enabled     bool
+	Wires       []Wire
+	PrimaryWire Wire
 	// Wires explicitly includes only enabled transports; AnthropicWire reports
 	// the concrete endpoint the launcher must use.
 	AnthropicWire string
@@ -106,12 +110,16 @@ type rawInstancesDoc struct {
 }
 
 type rawInstance struct {
-	Type          string              `toml:"type"`
-	BaseURL       string              `toml:"base_url"`
-	AnthropicBase string              `toml:"anthropic_base"`
-	SecretKeyName string              `toml:"secret_key_name"`
-	ProviderName  string              `toml:"provider_name"`
-	PIProfile     any                 `toml:"pi_profile"`
+	Type          string `toml:"type"`
+	BaseURL       string `toml:"base_url"`
+	AnthropicBase string `toml:"anthropic_base"`
+	SecretKeyName string `toml:"secret_key_name"`
+	ProviderName  string `toml:"provider_name"`
+	// CldEnable opts this instance in to the launcher. Absent means disabled:
+	// the instance file is shared with Pi, so visibility in cld has to be
+	// stated rather than inherited. pi_profile is deliberately not parsed any
+	// more - cld no longer filters by profile.
+	CldEnable     *bool               `toml:"cld_enable"`
 	Wires         []string            `toml:"wires"`
 	PrimaryWire   string              `toml:"primary_wire"`
 	ModelsInclude []string            `toml:"models_include"`
@@ -306,9 +314,38 @@ func collapseSlashes(s string) string {
 	return s
 }
 
-// LoadInstances parses the instance file and resolves each entry through its
-// provider type, so callers get concrete endpoints.
-func LoadInstances(types *ProviderTypes) (map[string]*Instance, error) {
+// InstanceSet is the result of reading the instance file.
+//
+// cld_enable is the first gate: an entry that does not ask for cld visibility is
+// never resolved, so a broken type or missing wire on a Pi-only instance can
+// never produce a diagnostic. Only opted-in entries are validated, and only they
+// can land in Broken.
+type InstanceSet struct {
+	// Enabled holds the launched-able instances, keyed by name.
+	Enabled map[string]*Instance
+	// Disabled lists names present in the file without cld_enable = true. They are
+	// remembered only so `cld <name>` can explain itself; listing stays silent
+	// about them.
+	Disabled []string
+	// Broken holds opted-in entries that failed to resolve. These are real
+	// configuration errors and do get reported.
+	Broken []SkippedInstance
+}
+
+// SkippedInstance records an opted-in entry the launcher could not use. Skipping
+// is not fatal: one broken instance must not hide every other instance from
+// `cld --list`, which is what a fail-fast loop used to do.
+type SkippedInstance struct {
+	Name   string
+	Reason string
+}
+
+// LoadInstances parses the instance file and resolves the enabled entries through
+// their provider type, so callers get concrete endpoints.
+//
+// Only a missing, unreadable, or malformed file is fatal; a single unusable entry
+// is reported through InstanceSet.Broken instead.
+func LoadInstances(types *ProviderTypes) (*InstanceSet, error) {
 	path, err := InstancesPath()
 	if err != nil {
 		return nil, err
@@ -326,15 +363,25 @@ func LoadInstances(types *ProviderTypes) (map[string]*Instance, error) {
 	if raw.Version != 3 {
 		return nil, fmt.Errorf("%s: version %d is not supported; this build reads version = 3", path, raw.Version)
 	}
-	out := map[string]*Instance{}
+
+	set := &InstanceSet{Enabled: map[string]*Instance{}}
 	for name, r := range raw.Instances {
+		// Check the opt-in before anything else: a Pi-only entry is none of cld's
+		// business, so it must not be parsed, validated, or mentioned.
+		if r.CldEnable == nil || !*r.CldEnable {
+			set.Disabled = append(set.Disabled, name)
+			continue
+		}
 		inst, err := resolveInstance(name, r, types)
 		if err != nil {
-			return nil, err
+			set.Broken = append(set.Broken, SkippedInstance{Name: name, Reason: err.Error()})
+			continue
 		}
-		out[name] = inst
+		set.Enabled[name] = inst
 	}
-	return out, nil
+	sort.Strings(set.Disabled)
+	sort.Slice(set.Broken, func(i, j int) bool { return set.Broken[i].Name < set.Broken[j].Name })
+	return set, nil
 }
 
 func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instance, error) {
@@ -430,7 +477,9 @@ func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instanc
 		BaseURL:       base,
 		AnthropicBase: strings.TrimRight(r.AnthropicBase, "/"),
 		SecretKeyName: firstNonEmpty(r.SecretKeyName, r.ProviderName),
-		Profiles:      parseProfiles(r.PIProfile),
+		// LoadInstances only resolves opted-in entries, so reaching this point
+		// already implies cld_enable = true.
+		Enabled:       true,
 		Wires:         wires,
 		PrimaryWire:   primary,
 		AnthropicWire: anthropicWire,
@@ -463,28 +512,6 @@ func resolveInstance(name string, r rawInstance, types *ProviderTypes) (*Instanc
 	return inst, nil
 }
 
-// parseProfiles accepts the several shapes pi_profile has taken.
-func parseProfiles(v any) []string {
-	switch t := v.(type) {
-	case nil:
-		return []string{"default"}
-	case string:
-		return []string{t}
-	case []any:
-		out := make([]string, 0, len(t))
-		for _, e := range t {
-			if s, ok := e.(string); ok {
-				out = append(out, s)
-			}
-		}
-		return out
-	case []string:
-		return t
-	default:
-		return []string{"default"}
-	}
-}
-
 // parsePatterns accepts either a plain array or a table with `patterns`.
 func parsePatterns(v any) []string {
 	switch t := v.(type) {
@@ -515,24 +542,6 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-// InProfile reports whether an instance is active for the current profile.
-func (i *Instance) InProfile(active string) bool {
-	if active == "" {
-		active = "default"
-	}
-	for _, p := range i.Profiles {
-		if p == active || p == "*" {
-			return true
-		}
-	}
-	return false
-}
-
-// ActiveProfile reads PI_PROFILE.
-func ActiveProfile() string {
-	return envOr("PI_PROFILE", "default")
 }
 
 // binDir returns the primary user bin directory, or "" when home is unknown.

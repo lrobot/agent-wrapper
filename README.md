@@ -36,14 +36,13 @@ mise run install-local     # 只编译本机并覆盖 ~/.local/bin/cld
 ```text
 cld                        官方模式（api.anthropic.com）
 cld <instance> [args...]   通过 <instance> 启动 Claude Code
-cld _instances             列出当前 profile 的实例
+cld --list                 列出 cld 可用的实例
 cld <instance> _modelselect 交互选择模型并保存
 cld completion <shell>     bash / zsh / pwsh 补全
 cld --version
 ```
 
 实例之后的参数原样传给 `claude`：
-
 ```bash
 cld gzlangze -p "解释这段代码"
 cld gzlangze --resume
@@ -60,7 +59,7 @@ cld gzlangze --resume
 type = "tm"
 base_url = "https://token.gzlangze.cn"
 secret_key_name = "gzlangze"
-pi_profile = ["default"]
+cld_enable = true
 wires = ["anthropic", "chat", "responses"]
 
 [instances.gzlangze.models."cmcc-dsv41017-free"]
@@ -100,15 +99,42 @@ mise run sync-ai-info
 
 旧的 `cld.<instance>.yaml` 会在首次读取时自动迁移（原文件保留但不再读取）。
 
+### 实例可见性
+
+`cld` **不看 `PI_PROFILE`**，也不做 profile 过滤。实例是否可以被 cld 启动，只看
+该实例自己的字段：
+
+```toml
+[instances.gzlangze]
+cld_enable = true    # 只有显式写 true 才对 cld 可见
+```
+
+**缺失即禁用。** 实例文件是和 Pi 共用的，cld 不继承任何默认值，避免共享配置时
+把不该暴露的网关带进 launcher。
+
+`cld --list` 只把启用的实例名打到 stdout（一行一个，可直接用于管道和补全），
+其余原因（未设 `cld_enable`、缺 anthropic wire）打到 stderr：
+
+```text
+$ cld --list
+gzlangze
+wodelou
+cld: skipping instance gemini: instances.gemini: cld requires the anthropic wire to be enabled
+```
+
+单条实例不可用不会连累整个文件。指定的名字已在配置中但未启用时，`cld` 会明确
+报错而不是退回官方模式 —— 否则 `claude` 会忽略多余的位置参数，静默连上
+`api.anthropic.com`。
+
 ### 环境变量
 
 | 变量 | 用途 |
 |---|---|
-| `PI_PROFILE` | 选择 profile（默认 `default`） |
 | `AGENT_INSTANCES_CONFIG` | 覆盖实例文件路径 |
 | `AGENT_PROVIDER_TYPES` | 覆盖类型文件路径 |
 | `AGENT_SECRET_SCRIPT` | 覆盖密钥脚本 |
-| `CLD_CLAUDE_BIN` | 覆盖 claude 二进制 |
+| `CLD_CLAUDE_BIN` | 覆盖 claude 二进制（显式设置时不做镜像） |
+| `CLD_NO_MIRROR` | 设为任意非空值则跳过 `cldbin` 镜像 |
 | `AGENT_CATALOG_URL` | 覆盖 models.dev 地址 |
 
 ## 密钥
@@ -133,6 +159,34 @@ Claude 对无法识别的模型 ID 一律假设 200K。`cld` 用两种方式纠�
 窗口来源优先级：实例 `context_window` 覆盖 → `/models` 实时值 → `model_catalog`
 指向的 models.dev 条目 → `model_limits.toml` 默认值。
 
+## cldbin 镜像
+claude 的进程名会命中按名字匹配的代理规则。例如 Proxifier 里常见的这条会把
+`claude` / `claude*` 全部推给 SOCKS5：
+
+```xml
+<Rule enabled="true">
+    <Name>claude</Name>
+    <Applications>claude;claude*</Applications>
+    <Action type="Proxy">100</Action>
+</Rule>
+```
+
+网关连接被这样接管通常不是想要的，所以 `cld` 在启动前把真实二进制镜像成
+**同目录下的 `cldbin`**，再 exec 这个副本 —— 进程名变了，规则不再命中。
+
+镜像优先用**硬链接**（同一 inode，不占额外磁盘），文件系统不支持时（跨设备、
+FAT/exFAT）回退为全量复制。判定是否需要重建看 `os.SameFile`，因此 mise 升级
+claude 后启动会重建一次。
+
+目标路径：`claude` 所在目录的 `cldbin` → 回退 `~/.local/bin/cldbin`。
+注意 mise 的安装目录在 `PATH` 里通常排在 `~/.local/bin` 之前，所以副本必须叫
+`cldbin` 而不是 `cld`，否则会遮蔽 launcher 自己。
+
+跳过镜像的两种方式：`CLD_NO_MIRROR=1`，或显式设置 `CLD_CLAUDE_BIN`。
+
+两处目标都不可写时，Unix 上直接报错退出（宁可失败，也不让网关流量静默走代理），
+Windows 上只警告并运行原始 `claude`。
+
 ## 构建与测试
 
 ```bash
@@ -151,4 +205,9 @@ mise run release 0.1.0  # 构建 + tag + 推送 + gh release create
 | `providers.toml` | 不再读取，端点由类型派生 |
 | 配置文件格式 | 模型选择从 YAML 改为 TOML，首次自动迁移 |
 | `yq` | 不再需要 |
-| 行为 | `_instances` 输出正确的实例名（TS 版在 v3 下会输出字段名） |
+| `cldbin` 镜像 | 已对齐；但重建判定从比较 mtime（mise 安装的二进制 mtime 恒为 0，实际从不刷新）改为 `os.SameFile` |
+| 镜像机制 | TS 版固定全量复制；Go 版优先硬链接 |
+| 实例解析 | 单条实例不可用时跳过并在 stderr 说明，不再整体失败（TS 版本来就不校验 wire） |
+| 可见性 | TS 版用 `PI_PROFILE` 过滤；Go 版改为实例自声明的 `cld_enable = true` |
+| 列表命令 | `_instances` 改为 `--list` |
+| 行为 | `--list` 输出正确的实例名（TS 版在 v3 下会输出字段名） |

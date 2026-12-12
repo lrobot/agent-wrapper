@@ -15,17 +15,17 @@ const usage = `cld - run Claude Code against a configured gateway
 Usage:
   cld                        official mode (api.anthropic.com)
   cld <instance> [args...]   run Claude Code through <instance>
-  cld _instances             list instances active for the current profile
+  cld --list                 list instances enabled for cld (cld_enable = true)
   cld <instance> _modelselect
                              pick models for an instance and save the choice
   cld completion <shell>     print completion for bash, zsh or pwsh
   cld --version              print version
 
 Environment:
-  PI_PROFILE              select the profile (default "default")
   AGENT_INSTANCES_CONFIG  override the instance file
   AGENT_PROVIDER_TYPES    override the provider types file
-  CLD_CLAUDE_BIN          override the claude binary
+  CLD_CLAUDE_BIN          override the claude binary (no cldbin mirror)
+  CLD_NO_MIRROR           set to skip the cldbin process-name mirror
   AGENT_SECRET_SCRIPT     override the secret wrapper
 `
 
@@ -51,10 +51,12 @@ func run(argv []string) error {
 				shell = argv[1]
 			}
 			return printCompletion(shell)
+		case "--list":
+			return listInstances()
 		}
 	}
 
-	instances, err := loadActiveInstances()
+	instances, err := loadInstances()
 	if err != nil {
 		// Official mode must keep working when config is broken or absent.
 		if len(argv) > 0 && !isKnownInstanceFallback(argv[0]) {
@@ -63,26 +65,48 @@ func run(argv []string) error {
 		return err
 	}
 
-	if len(argv) > 0 && argv[0] == "_instances" {
-		names := make([]string, 0, len(instances))
-		for name := range instances {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		for _, name := range names {
-			fmt.Println(name)
-		}
-		return nil
-	}
-
-	// A first argument matching an instance selects it; anything else passes
-	// through to claude unchanged.
+	// A first argument matching an enabled instance selects it; anything else
+	// passes through to claude unchanged.
 	if len(argv) > 0 {
-		if inst, ok := instances[argv[0]]; ok {
+		if inst, ok := instances.Enabled[argv[0]]; ok {
 			return runInstance(inst, argv[1:])
+		}
+		// A configured instance that is not enabled would otherwise fall through
+		// to official mode, where claude ignores the stray positional argument
+		// and talks to api.anthropic.com - the opposite of what was asked for.
+		if reason, configured := unavailableReason(argv[0], instances); configured {
+			return fmt.Errorf("instance %q is not available to cld: %s", argv[0], reason)
 		}
 	}
 	return runOfficial(argv)
+}
+
+// listInstances prints the instances cld may launch. Only enabled names go to
+// stdout, one per line, so the output stays usable in a pipeline and in shell
+// completion.
+//
+// Silence is the point for instances that never opted in: the instance file is
+// shared with Pi, so most entries are expected to be invisible to cld and
+// narrating each one would bury the real problems. An entry that did ask for cld
+// visibility but cannot serve Anthropic Messages is a genuine configuration
+// error and is reported on stderr.
+func listInstances() error {
+	instances, err := loadInstances()
+	if err != nil {
+		return err
+	}
+	names := make([]string, 0, len(instances.Enabled))
+	for name := range instances.Enabled {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Println(name)
+	}
+	for _, b := range instances.Broken {
+		fmt.Fprintf(os.Stderr, "cld: skipping instance %s: %s\n", b.Name, b.Reason)
+	}
+	return nil
 }
 
 // isKnownInstanceFallback lets official mode proceed when config loading fails
@@ -91,28 +115,40 @@ func isKnownInstanceFallback(arg string) bool {
 	return strings.HasPrefix(arg, "-")
 }
 
-func loadActiveInstances() (map[string]*Instance, error) {
+// loadInstances reads the instance file through the provider types. The cld_enable
+// gate is applied inside LoadInstances, before any per-entry validation.
+func loadInstances() (*InstanceSet, error) {
 	types, _, err := LoadProviderTypes()
 	if err != nil {
 		return nil, err
 	}
-	all, err := LoadInstances(types)
-	if err != nil {
-		return nil, err
-	}
-	profile := ActiveProfile()
-	active := make(map[string]*Instance, len(all))
-	for name, inst := range all {
-		if inst.InProfile(profile) {
-			active[name] = inst
+	return LoadInstances(types)
+}
+
+// unavailableReason explains why a name in the instance file cannot be launched.
+// `configured` is false when the name is absent entirely, in which case the
+// caller keeps passing it through to claude.
+func unavailableReason(name string, set *InstanceSet) (string, bool) {
+	for _, b := range set.Broken {
+		if b.Name == name {
+			return b.Reason, true
 		}
 	}
-	return active, nil
+	for _, d := range set.Disabled {
+		if d == name {
+			return "cld_enable is not set to true", true
+		}
+	}
+	return "", false
 }
 
 // runOfficial launches claude with every cld-managed variable cleared.
 func runOfficial(argv []string) error {
 	bin, err := ResolveClaudeBinary()
+	if err != nil {
+		return err
+	}
+	bin, err = MirrorClaudeBinary(bin)
 	if err != nil {
 		return err
 	}
@@ -171,6 +207,10 @@ func runInstance(inst *Instance, argv []string) error {
 	env["ANTHROPIC_MODEL"] = strPtr(applyContextWindow(primary, cfg.Window(primary), env))
 
 	bin, err := ResolveClaudeBinary()
+	if err != nil {
+		return err
+	}
+	bin, err = MirrorClaudeBinary(bin)
 	if err != nil {
 		return err
 	}
