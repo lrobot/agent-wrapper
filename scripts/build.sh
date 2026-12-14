@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Cross-compile cld and cdx for every supported platform.
-#
-# Go cross-compiles from any host with two environment variables and needs no
-# extra toolchain: CGO is disabled, so the result is a static single binary.
+# Cross-compile agp, agusage, cld, and cdx for every supported platform and
+# package one archive per platform so `mise use -g github:lrobot/agent-wrapper`
+# installs all four binaries in a single step.
 #
 # Usage: ./scripts/build.sh [version]
 set -euo pipefail
@@ -15,9 +14,6 @@ OUT="dist"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-# Keep the list in sync with the platforms documented in README.md. Asset names
-# are what mise's github backend scores: os name plus architecture, prefixed
-# with the repository name.
 TARGETS=(
   "linux-x64"
   "linux-arm64"
@@ -45,14 +41,25 @@ for suffix in "${TARGETS[@]}"; do
   ext=""
   [ "$GOOS" = "windows" ] && ext=".exe"
 
-  # All launchers ship from this repository and share a version.
+  stage="$OUT/stage-$suffix"
+  mkdir -p "$stage"
+
   for name in agp agusage cld cdx; do
-    out="$OUT/$name-$suffix$ext"
+    out="$stage/$name$ext"
     printf '==> %s (%s/%s)\n' "$out" "$GOOS" "$GOARCH"
     go build -trimpath \
       -ldflags "-s -w -X main.version=$VERSION" \
       -o "$out" "./cmd/$name"
   done
+
+  if [ "$GOOS" = "windows" ]; then
+    archive="$OUT/agent-wrapper-$suffix.zip"
+    (cd "$stage" && zip -q "../$(basename "$archive")" ./*)
+  else
+    archive="$OUT/agent-wrapper-$suffix.tar.gz"
+    tar -czf "$archive" -C "$stage" .
+  fi
+  rm -rf "$stage"
 done
 
 printf '\n==> built %s\n' "$VERSION"
