@@ -45,8 +45,8 @@ for suffix in "${TARGETS[@]}"; do
   ext=""
   [ "$GOOS" = "windows" ] && ext=".exe"
 
-  # Both launchers ship from this repository and share a version.
-  for name in cld cdx; do
+  # All launchers ship from this repository and share a version.
+  for name in agp cld cdx; do
     out="$OUT/$name-$suffix$ext"
     printf '==> %s (%s/%s)\n' "$out" "$GOOS" "$GOARCH"
     go build -trimpath \

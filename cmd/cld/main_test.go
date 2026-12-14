@@ -131,11 +131,29 @@ func googleOpenAITypes(t *testing.T) *instances.ProviderTypes {
 
 func writeInstances(t *testing.T, body string) string {
 	t.Helper()
-	p := filepath.Join(t.TempDir(), "instances.toml")
+	dir := t.TempDir()
+	p := filepath.Join(dir, "instances.toml")
 	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("AGENT_INSTANCES_CONFIG", p)
+	pt := filepath.Join(dir, "provider-types.toml")
+	ptBody := `version = 3
+
+[provider_types.google-openai]
+chat = "{base}"
+models = "{base}/models"
+supported_wires = ["chat"]
+
+[provider_types.tm]
+chat = "{base}/api/v3"
+anthropic = "{base}/api/anthropic"
+supported_wires = ["anthropic", "chat"]
+`
+	if err := os.WriteFile(pt, []byte(ptBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_PROVIDER_TYPES", pt)
 	return p
 }
 

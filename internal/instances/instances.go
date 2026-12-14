@@ -9,12 +9,15 @@ package instances
 
 import (
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 
@@ -143,11 +146,12 @@ type RawInstance struct {
 	ProviderName  string `toml:"provider_name"`
 	// CldEnable and CodexEnable opt this instance in to a specific launcher.
 	// Absent means disabled: the instance file is shared with Pi, so visibility
-	// has to be stated rather than inherited. pi_profile is deliberately not
-	// parsed - the launchers no longer filter by profile.
+	// has to be stated rather than inherited. pi_profile and pi_wires are
+	// Pi-only registration controls and are not used by cld/cdx.
 	CldEnable     *bool               `toml:"cld_enable"`
 	CodexEnable   *bool               `toml:"codex_enable"`
 	Wires         []string            `toml:"wires"`
+	PiWires       []string            `toml:"pi_wires"`
 	PrimaryWire   string              `toml:"primary_wire"`
 	ModelsInclude []string            `toml:"models_include"`
 	ModelsExclude any                 `toml:"models_exclude"`
@@ -226,25 +230,99 @@ func TypesCandidates() []string {
 
 // parsing -------------------------------------------------------------------
 
-// LoadProviderTypes reads the first existing types file.
-func LoadProviderTypes() (*ProviderTypes, string, error) {
-	var tried []string
-	for _, candidate := range TypesCandidates() {
-		tried = append(tried, candidate)
-		if !paths.FileExists(candidate) {
-			continue
-		}
-		var raw RawProviderTypes
-		if _, err := toml.DecodeFile(candidate, &raw); err != nil {
-			return nil, candidate, fmt.Errorf("parse %s: %w", candidate, err)
-		}
-		doc, err := NormalizeProviderTypes(raw)
-		if err != nil {
-			return nil, candidate, fmt.Errorf("%s: %w", candidate, err)
-		}
-		return doc, candidate, nil
+const (
+	// DefaultProviderTypesURL is the upstream ai-info provider-types.toml URL.
+	DefaultProviderTypesURL = "https://raw.giteeusercontent.com/lrobot/ai-info/raw/main/provider-types.toml"
+	providerTypesTTL        = 24 * time.Hour
+)
+
+func providerTypesURL() string {
+	if v := paths.EnvOr("AGENT_PROVIDER_TYPES_URL", ""); v != "" {
+		return v
 	}
-	return nil, "", fmt.Errorf("no provider types file found (looked for %s)", strings.Join(tried, ", "))
+	return DefaultProviderTypesURL
+}
+
+func decodeProviderTypesBytes(data []byte, source string) (*ProviderTypes, error) {
+	var raw RawProviderTypes
+	if _, err := toml.Decode(string(data), &raw); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", source, err)
+	}
+	doc, err := NormalizeProviderTypes(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return doc, nil
+}
+
+func fetchProviderTypes(url string) ([]byte, *ProviderTypes, error) {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, nil, err
+	}
+	doc, err := decodeProviderTypesBytes(body, url)
+	if err != nil {
+		return nil, nil, err
+	}
+	return body, doc, nil
+}
+
+// LoadProviderTypes reads the provider types file from AGENT_PROVIDER_TYPES if
+// set, or from ~/.cache/ai-info/provider-types.toml (downloading and caching
+// from DefaultProviderTypesURL when absent or stale).
+func LoadProviderTypes() (*ProviderTypes, string, error) {
+	if explicit := paths.EnvOr("AGENT_PROVIDER_TYPES", ""); explicit != "" {
+		data, err := os.ReadFile(explicit)
+		if err != nil {
+			return nil, explicit, fmt.Errorf("read %s: %w", explicit, err)
+		}
+		doc, err := decodeProviderTypesBytes(data, explicit)
+		return doc, explicit, err
+	}
+
+	candidates := TypesCandidates()
+	if len(candidates) == 0 {
+		return nil, "", fmt.Errorf("no provider types cache path available")
+	}
+	cachePath := candidates[0]
+
+	var staleDoc *ProviderTypes
+	if info, err := os.Stat(cachePath); err == nil {
+		if data, rerr := os.ReadFile(cachePath); rerr == nil {
+			if doc, derr := decodeProviderTypesBytes(data, cachePath); derr == nil {
+				if time.Since(info.ModTime()) < providerTypesTTL {
+					return doc, cachePath, nil
+				}
+				staleDoc = doc
+			}
+		}
+	}
+
+	url := providerTypesURL()
+	if body, doc, err := fetchProviderTypes(url); err == nil {
+		_ = os.MkdirAll(filepath.Dir(cachePath), 0o755)
+		_ = os.WriteFile(cachePath, body, 0o644)
+		now := time.Now()
+		_ = os.Chtimes(cachePath, now, now)
+		return doc, cachePath, nil
+	} else if staleDoc != nil {
+		return staleDoc, cachePath, nil
+	} else {
+		return nil, "", fmt.Errorf("no provider types file found at %s and download from %s failed: %w", cachePath, url, err)
+	}
 }
 
 // NormalizeProviderTypes validates and normalizes a raw types table.

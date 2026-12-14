@@ -43,31 +43,47 @@ func LoadCatalog() (*Catalog, error) {
 	return catalogValue, catalogErr
 }
 
+const catalogTTL = 24 * time.Hour
+
 func loadCatalogUncached() (*Catalog, error) {
 	path := catalogCachePath()
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if cat, perr := parseCatalog(data); perr == nil {
-			return cat, nil
+	var staleCat *Catalog
+	if info, err := os.Stat(path); err == nil {
+		if data, rerr := os.ReadFile(path); rerr == nil {
+			if cat, perr := parseCatalog(data); perr == nil {
+				if time.Since(info.ModTime()) < catalogTTL {
+					return cat, nil
+				}
+				staleCat = cat
+			}
 		}
 	}
 	url := catalogURL()
 	if url == "" {
-		return nil, nil
+		return staleCat, nil
 	}
 	req, err := limits.NewJSONRequest(url, "")
 	if err != nil {
+		if staleCat != nil {
+			return staleCat, nil
+		}
 		return nil, err
 	}
 	body, err := limits.DoRequest(req)
 	if err != nil {
+		if staleCat != nil {
+			return staleCat, nil
+		}
 		return nil, err
 	}
 	cat, err := parseCatalog(body)
 	if err != nil {
+		if staleCat != nil {
+			return staleCat, nil
+		}
 		return nil, err
 	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
@@ -180,5 +196,5 @@ func catalogURL() string {
 	if v := os.Getenv("AGENT_CATALOG_URL"); v != "" {
 		return v
 	}
-	return "https://models.dev/api.json"
+	return "https://raw.giteeusercontent.com/lrobot/ai-info/raw/main/models-dev.json"
 }
