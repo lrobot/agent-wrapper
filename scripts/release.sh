@@ -32,10 +32,10 @@ git push origin "refs/tags/$TAG"
 
 echo "==> creating GitHub release"
 gh release create "$TAG" \
-  dist/agp-* dist/cld-* dist/cdx-* \
+  dist/agp-* dist/agusage-* dist/cld-* dist/cdx-* \
   --repo "$REPO" \
   --title "agent-wrapper $VERSION" \
-  --notes "Cross-platform build of agp, cld, and cdx $VERSION.
+  --notes "Cross-platform build of agp, agusage, cld, and cdx $VERSION.
 
 Install or upgrade with mise:
 

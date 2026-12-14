@@ -17,10 +17,10 @@ run = [
 ]
 
 [tasks.install-local]
-description = "Build all launchers (agp, cld, cdx) for the host, install to ~/.local/bin, refresh completion"
+description = "Build all launchers (agp, agusage, cld, cdx) for the host, install to ~/.local/bin, refresh completion"
 run = """
 mkdir -p "$HOME/.local/bin"
-for bin in agp cld cdx; do
+for bin in agp agusage cld cdx; do
   CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=dev" \
     -o "$HOME/.local/bin/$bin" "./cmd/$bin" || exit 1
 done

@@ -35,6 +35,21 @@ const (
 
 var wireOrder = []Wire{WireAnthropic, WireChat, WireResponses}
 
+// UsageSpec defines how a provider type queries quota/usage/balance.
+type UsageSpec struct {
+	Adapter      string
+	Method       string
+	URL          string
+	Auth         string
+	Headers      map[string]string
+	BalancePath  string
+	TotalPath    string
+	UsedPath     string
+	UnitPath     string
+	Unit         string
+	IsActivePath string
+}
+
 // ProviderType is one entry from ai-info's provider-types.toml.
 type ProviderType struct {
 	// WireTemplates holds wire base URLs. Pi appends the operation path, so a
@@ -45,6 +60,7 @@ type ProviderType struct {
 	SupportedWires []Wire
 	DefaultWires   []Wire
 	AuthDefaults   map[Wire]string
+	Usage          UsageSpec
 }
 
 // ProviderTypes is the parsed provider-types.toml document.
@@ -92,6 +108,17 @@ type Instance struct {
 	ModelRules    []ModelEntry
 	// LegacyExclude holds pre-v3 regex exclusions.
 	LegacyExclude []string
+
+	// Usage query configuration (resolved from provider_types.<type>.usage +
+	// flat instance usage_* overrides).
+	UsageEnabled  bool
+	UsageAdapter  string
+	UsageMethod   string
+	UsageURL      string
+	UsageAuth     string
+	UsageProxy    string
+	UsageTokenCmd string
+	UsageSpec     UsageSpec
 }
 
 // raw TOML shapes -----------------------------------------------------------
@@ -103,8 +130,24 @@ type RawProviderTypes struct {
 	ProviderTypes map[string]RawProviderType `toml:"provider_types"`
 }
 
+// RawUsageSpec is the optional [provider_types.<type>.usage] table.
+type RawUsageSpec struct {
+	Adapter      string            `toml:"adapter"`
+	Method       string            `toml:"method"`
+	URL          string            `toml:"url"`
+	Auth         string            `toml:"auth"`
+	Headers      map[string]string `toml:"headers"`
+	BalancePath  string            `toml:"balance_path"`
+	TotalPath    string            `toml:"total_path"`
+	UsedPath     string            `toml:"used_path"`
+	UnitPath     string            `toml:"unit_path"`
+	Unit         string            `toml:"unit"`
+	IsActivePath string            `toml:"is_active_path"`
+}
+
 // RawProviderType is one entry of RawProviderTypes.
 type RawProviderType struct {
+	Extends        string            `toml:"extends"`
 	Anthropic      string            `toml:"anthropic"`
 	Chat           string            `toml:"chat"`
 	Responses      string            `toml:"responses"`
@@ -112,6 +155,7 @@ type RawProviderType struct {
 	SupportedWires []string          `toml:"supported_wires"`
 	DefaultWires   []string          `toml:"default_wires"`
 	Auth           map[string]string `toml:"auth"`
+	Usage          RawUsageSpec      `toml:"usage"`
 }
 
 type rawInstancesDoc struct {
@@ -161,6 +205,15 @@ type RawInstance struct {
 	// this as secret_use_as_auth_token; some gateways need Bearer instead.
 	Auth     string                 `toml:"auth"`
 	Override map[string]RawOverride `toml:"override"`
+
+	// Usage query fields (flat instance-level configuration & overrides).
+	UsageEnable   *bool  `toml:"usage_enable"`
+	UsageAdapter  string `toml:"usage_adapter"`
+	UsageMethod   string `toml:"usage_method"`
+	UsageURL      string `toml:"usage_url"`
+	UsageAuth     string `toml:"usage_auth"`
+	UsageProxy    string `toml:"usage_proxy"`
+	UsageTokenCmd string `toml:"usage_token_cmd"`
 }
 
 // rawOverride mirrors the v3 per-wire override table.
@@ -325,13 +378,111 @@ func LoadProviderTypes() (*ProviderTypes, string, error) {
 	}
 }
 
+func resolveRawTypeInheritance(rawMap map[string]RawProviderType, name string, visiting map[string]bool, cache map[string]RawProviderType) (RawProviderType, error) {
+	if r, ok := cache[name]; ok {
+		return r, nil
+	}
+	if visiting[name] {
+		return RawProviderType{}, fmt.Errorf("provider_types.%s.extends: inheritance cycle detected", name)
+	}
+	r, ok := rawMap[name]
+	if !ok {
+		return RawProviderType{}, fmt.Errorf("provider_types.%s: missing type", name)
+	}
+	if r.Extends == "" {
+		cache[name] = r
+		return r, nil
+	}
+	if _, ok := rawMap[r.Extends]; !ok {
+		return RawProviderType{}, fmt.Errorf("provider_types.%s.extends: unknown type %q", name, r.Extends)
+	}
+	visiting[name] = true
+	parent, err := resolveRawTypeInheritance(rawMap, r.Extends, visiting, cache)
+	delete(visiting, name)
+	if err != nil {
+		return RawProviderType{}, err
+	}
+
+	merged := parent
+	if r.Anthropic != "" {
+		merged.Anthropic = r.Anthropic
+	}
+	if r.Chat != "" {
+		merged.Chat = r.Chat
+	}
+	if r.Responses != "" {
+		merged.Responses = r.Responses
+	}
+	if r.Models != "" {
+		merged.Models = r.Models
+	}
+	if len(r.SupportedWires) > 0 {
+		merged.SupportedWires = r.SupportedWires
+	}
+	if len(r.DefaultWires) > 0 {
+		merged.DefaultWires = r.DefaultWires
+	}
+	if len(r.Auth) > 0 {
+		mergedAuth := make(map[string]string, len(parent.Auth)+len(r.Auth))
+		for k, v := range parent.Auth {
+			mergedAuth[k] = v
+		}
+		for k, v := range r.Auth {
+			mergedAuth[k] = v
+		}
+		merged.Auth = mergedAuth
+	}
+	if r.Usage.Adapter != "" {
+		merged.Usage.Adapter = r.Usage.Adapter
+	}
+	if r.Usage.Method != "" {
+		merged.Usage.Method = r.Usage.Method
+	}
+	if r.Usage.URL != "" {
+		merged.Usage.URL = r.Usage.URL
+	}
+	if r.Usage.Auth != "" {
+		merged.Usage.Auth = r.Usage.Auth
+	}
+	if len(r.Usage.Headers) > 0 {
+		merged.Usage.Headers = r.Usage.Headers
+	}
+	if r.Usage.BalancePath != "" {
+		merged.Usage.BalancePath = r.Usage.BalancePath
+	}
+	if r.Usage.TotalPath != "" {
+		merged.Usage.TotalPath = r.Usage.TotalPath
+	}
+	if r.Usage.UsedPath != "" {
+		merged.Usage.UsedPath = r.Usage.UsedPath
+	}
+	if r.Usage.UnitPath != "" {
+		merged.Usage.UnitPath = r.Usage.UnitPath
+	}
+	if r.Usage.Unit != "" {
+		merged.Usage.Unit = r.Usage.Unit
+	}
+	if r.Usage.IsActivePath != "" {
+		merged.Usage.IsActivePath = r.Usage.IsActivePath
+	}
+	merged.Extends = ""
+	cache[name] = merged
+	return merged, nil
+}
+
 // NormalizeProviderTypes validates and normalizes a raw types table.
 func NormalizeProviderTypes(raw RawProviderTypes) (*ProviderTypes, error) {
 	doc := &ProviderTypes{Version: raw.Version, Types: map[string]ProviderType{}}
 	if len(raw.ProviderTypes) == 0 {
 		return nil, fmt.Errorf("provider_types: no types defined")
 	}
-	for name, r := range raw.ProviderTypes {
+	resolvedCache := map[string]RawProviderType{}
+	visiting := map[string]bool{}
+	for name := range raw.ProviderTypes {
+		r, err := resolveRawTypeInheritance(raw.ProviderTypes, name, visiting, resolvedCache)
+		if err != nil {
+			return nil, err
+		}
 		t := ProviderType{
 			WireTemplates: map[Wire]string{},
 			AuthDefaults:  map[Wire]string{},
@@ -346,6 +497,19 @@ func NormalizeProviderTypes(raw RawProviderTypes) (*ProviderTypes, error) {
 			t.WireTemplates[WireResponses] = r.Responses
 		}
 		t.ModelsTemplate = r.Models
+		t.Usage = UsageSpec{
+			Adapter:      strings.TrimSpace(r.Usage.Adapter),
+			Method:       strings.TrimSpace(r.Usage.Method),
+			URL:          strings.TrimSpace(r.Usage.URL),
+			Auth:         strings.TrimSpace(r.Usage.Auth),
+			Headers:      r.Usage.Headers,
+			BalancePath:  strings.TrimSpace(r.Usage.BalancePath),
+			TotalPath:    strings.TrimSpace(r.Usage.TotalPath),
+			UsedPath:     strings.TrimSpace(r.Usage.UsedPath),
+			UnitPath:     strings.TrimSpace(r.Usage.UnitPath),
+			Unit:         strings.TrimSpace(r.Usage.Unit),
+			IsActivePath: strings.TrimSpace(r.Usage.IsActivePath),
+		}
 		for _, w := range r.SupportedWires {
 			wire, err := parseWire(w)
 			if err != nil {
@@ -558,7 +722,8 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 			responsesOn = true
 		}
 	}
-	if !anthropicOn && !responsesOn {
+	usageEnabled := r.UsageEnable != nil && *r.UsageEnable
+	if !anthropicOn && !responsesOn && !usageEnabled {
 		return nil, fmt.Errorf("instances.%s: needs the anthropic wire (cld) or the responses wire (cdx); neither is enabled", name)
 	}
 
@@ -606,6 +771,11 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 		}
 	}
 
+	usageURL := firstNonEmpty(strings.TrimSpace(r.UsageURL), pt.Usage.URL)
+	if usageURL != "" {
+		usageURL = derive(usageURL, base, strings.TrimRight(r.AnthropicBase, "/"))
+	}
+
 	inst := &Instance{
 		Name:          name,
 		TypeName:      r.Type,
@@ -621,6 +791,14 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 		Auth:          auth,
 		ModelsInclude: r.ModelsInclude,
 		LegacyExclude: r.PIExclude,
+		UsageEnabled:  usageEnabled,
+		UsageAdapter:  firstNonEmpty(strings.TrimSpace(r.UsageAdapter), pt.Usage.Adapter),
+		UsageMethod:   strings.ToUpper(firstNonEmpty(strings.TrimSpace(r.UsageMethod), pt.Usage.Method)),
+		UsageURL:      usageURL,
+		UsageAuth:     firstNonEmpty(strings.TrimSpace(r.UsageAuth), pt.Usage.Auth),
+		UsageProxy:    strings.TrimSpace(r.UsageProxy),
+		UsageTokenCmd: strings.TrimSpace(r.UsageTokenCmd),
+		UsageSpec:     pt.Usage,
 	}
 	if pt.ModelsTemplate != "" {
 		inst.ModelsURL = derive(pt.ModelsTemplate, base, strings.TrimRight(r.AnthropicBase, "/"))
