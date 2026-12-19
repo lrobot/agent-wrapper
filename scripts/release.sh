@@ -35,7 +35,7 @@ gh release create "$TAG" \
   dist/agent-wrapper-*.tar.gz dist/agent-wrapper-*.zip \
   --repo "$REPO" \
   --title "agent-wrapper $VERSION" \
-  --notes "Cross-platform build of agp, agusage, cld, and cdx $VERSION.
+  --notes "Cross-platform build of agp, agusage, cld, cdx, and agent_server $VERSION.
 
 Install or upgrade with mise:
 

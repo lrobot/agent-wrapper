@@ -342,3 +342,91 @@ func TestDefaultsOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadAllInstancesChatOnlyAndWireAuth(t *testing.T) {
+	types, err := NormalizeProviderTypes(RawProviderTypes{
+		Version: 3,
+		ProviderTypes: map[string]RawProviderType{
+			"chat_only": {
+				Chat:           "{base}",
+				Models:         "{base}/models",
+				SupportedWires: []string{"chat"},
+				DefaultWires:   []string{"chat"},
+			},
+			"multi": {
+				Anthropic:      "{base}/api/anthropic",
+				Chat:           "{base}/api/v3",
+				Responses:      "{base}/api/v3",
+				Models:         "{base}/api/v3/models",
+				SupportedWires: []string{"anthropic", "chat", "responses"},
+				DefaultWires:   []string{"anthropic", "chat", "responses"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeProviderTypes: %v", err)
+	}
+
+	p := filepath.Join(t.TempDir(), "instances.toml")
+	body := `version = 3
+
+[instances.chat_inst]
+type = "chat_only"
+base_url = "https://chat.example.test/v1"
+secret_key_name = "chat_key"
+discovery_proxy = "socks5://127.0.0.1:7890"
+
+[instances.multi_inst]
+type = "multi"
+base_url = "https://multi.example.test"
+secret_key_name = "multi_key"
+auth = "x-api-key"
+
+[instances.multi_inst.override.chat]
+auth = "bearer"
+base_url = "https://override.example.test/v1"
+`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_INSTANCES_CONFIG", p)
+
+	set, err := LoadAllInstances(types)
+	if err != nil {
+		t.Fatalf("LoadAllInstances: %v", err)
+	}
+	if len(set.Broken) != 0 {
+		t.Fatalf("unexpected broken instances: %+v", set.Broken)
+	}
+
+	chatInst := set.Enabled["chat_inst"]
+	if chatInst == nil {
+		t.Fatal("chat_inst missing")
+	}
+	if chatInst.ChatWire != "https://chat.example.test/v1" {
+		t.Errorf("chatInst.ChatWire = %q", chatInst.ChatWire)
+	}
+	if chatInst.WireAuth[WireChat] != "bearer" {
+		t.Errorf("chatInst.WireAuth[chat] = %q, want bearer", chatInst.WireAuth[WireChat])
+	}
+	if chatInst.DiscoveryProxy != "socks5://127.0.0.1:7890" {
+		t.Errorf("chatInst.DiscoveryProxy = %q", chatInst.DiscoveryProxy)
+	}
+
+	multi := set.Enabled["multi_inst"]
+	if multi == nil {
+		t.Fatal("multi_inst missing")
+	}
+	if multi.ChatWire != "https://override.example.test/v1" {
+		t.Errorf("multi.ChatWire = %q", multi.ChatWire)
+	}
+	if multi.WireAuth[WireAnthropic] != "x-api-key" {
+		t.Errorf("multi.WireAuth[anthropic] = %q, want x-api-key", multi.WireAuth[WireAnthropic])
+	}
+	if multi.WireAuth[WireChat] != "bearer" {
+		t.Errorf("multi.WireAuth[chat] = %q, want bearer", multi.WireAuth[WireChat])
+	}
+	if multi.WireAuth[WireResponses] != "bearer" {
+		t.Errorf("multi.WireAuth[responses] = %q, want bearer", multi.WireAuth[WireResponses])
+	}
+}

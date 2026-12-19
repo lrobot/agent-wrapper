@@ -1,2 +1,4 @@
 /dist/
 *.test
+/cmd/agent_server/web/node_modules/
+/cmd/agent_server/web/dist/

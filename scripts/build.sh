@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Cross-compile agp, agusage, cld, and cdx for every supported platform and
-# package one archive per platform so `mise use -g github:lrobot/agent-wrapper`
-# installs all four binaries in a single step.
+# Cross-compile agp, agusage, cld, cdx, and agent_server for every supported
+# platform and package one archive per platform so
+# `mise use -g github:lrobot/agent-wrapper` installs all binaries in one step.
 #
 # Usage: ./scripts/build.sh [version]
 set -euo pipefail
@@ -10,6 +10,15 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 VERSION="${1:-0.0.0-dev}"
 OUT="dist"
+
+printf '==> building agent_server web UI\n'
+(
+  cd cmd/agent_server/web
+  if [ ! -d node_modules ]; then
+    pnpm install --frozen-lockfile || pnpm install
+  fi
+  pnpm build
+)
 
 rm -rf "$OUT"
 mkdir -p "$OUT"
@@ -44,7 +53,7 @@ for suffix in "${TARGETS[@]}"; do
   stage="$OUT/stage-$suffix"
   mkdir -p "$stage"
 
-  for name in agp agusage cld cdx; do
+  for name in agp agusage cld cdx agent_server; do
     out="$stage/$name$ext"
     printf '==> %s (%s/%s)\n' "$out" "$GOOS" "$GOARCH"
     go build -trimpath \

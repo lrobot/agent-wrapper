@@ -96,13 +96,16 @@ type Instance struct {
 	CodexEnabled bool
 	Wires        []Wire
 	PrimaryWire  Wire
-	// Wires explicitly includes only enabled transports. AnthropicWire and
-	// ResponsesWire report the concrete endpoints cld and cdx respectively need;
-	// empty means the instance does not enable that wire.
-	AnthropicWire string
-	ResponsesWire string
-	Auth          string
-	ModelsURL     string
+	// Wires explicitly includes only enabled transports. AnthropicWire,
+	// ChatWire, and ResponsesWire report the concrete endpoints for each enabled
+	// wire; empty means the instance does not enable that wire.
+	AnthropicWire  string
+	ChatWire       string
+	ResponsesWire  string
+	Auth           string
+	WireAuth       map[Wire]string
+	DiscoveryProxy string
+	ModelsURL      string
 	ModelsInclude []string
 	ModelsExclude []string
 	ModelRules    []ModelEntry
@@ -203,8 +206,9 @@ type RawInstance struct {
 	PIExclude     []string            `toml:"pi_models_exclude"`
 	// Auth overrides the type default for this instance. The TS config carried
 	// this as secret_use_as_auth_token; some gateways need Bearer instead.
-	Auth     string                 `toml:"auth"`
-	Override map[string]RawOverride `toml:"override"`
+	Auth           string                 `toml:"auth"`
+	DiscoveryProxy string                 `toml:"discovery_proxy"`
+	Override       map[string]RawOverride `toml:"override"`
 
 	// Usage query fields (flat instance-level configuration & overrides).
 	UsageEnable   *bool  `toml:"usage_enable"`
@@ -612,6 +616,16 @@ type SkippedInstance struct {
 // Only a missing, unreadable, or malformed file is fatal; a single unusable entry
 // is reported through InstanceSet.Broken instead.
 func LoadInstances(types *ProviderTypes, visible func(RawInstance) bool) (*InstanceSet, error) {
+	return loadInstancesWithOptions(types, visible, false)
+}
+
+// LoadAllInstances loads every instance in the file, including chat-only ones
+// that cld and cdx ignore. Intended for tools such as agent_server.
+func LoadAllInstances(types *ProviderTypes) (*InstanceSet, error) {
+	return loadInstancesWithOptions(types, func(RawInstance) bool { return true }, true)
+}
+
+func loadInstancesWithOptions(types *ProviderTypes, visible func(RawInstance) bool, allowChatOnly bool) (*InstanceSet, error) {
 	path, err := InstancesPath()
 	if err != nil {
 		return nil, err
@@ -644,7 +658,7 @@ func LoadInstances(types *ProviderTypes, visible func(RawInstance) bool) (*Insta
 			set.Disabled = append(set.Disabled, name)
 			continue
 		}
-		inst, err := resolveInstance(name, r, types)
+		inst, err := resolveInstanceWithOptions(name, r, types, allowChatOnly)
 		if err != nil {
 			set.Broken = append(set.Broken, SkippedInstance{Name: name, Reason: err.Error()})
 			continue
@@ -657,6 +671,10 @@ func LoadInstances(types *ProviderTypes, visible func(RawInstance) bool) (*Insta
 }
 
 func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instance, error) {
+	return resolveInstanceWithOptions(name, r, types, false)
+}
+
+func resolveInstanceWithOptions(name string, r RawInstance, types *ProviderTypes, allowChatOnly bool) (*Instance, error) {
 	pt, ok := types.Types[r.Type]
 	if !ok {
 		return nil, fmt.Errorf("instances.%s.type: unknown type %q", name, r.Type)
@@ -709,42 +727,59 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 		primary = w
 	}
 
-	// cld always talks Anthropic Messages, so the anthropic wire must be on.
 	anthropicOn := false
-	for _, w := range wires {
-		if w == WireAnthropic {
-			anthropicOn = true
-		}
-	}
+	chatOn := false
 	responsesOn := false
 	for _, w := range wires {
-		if w == WireResponses {
+		switch w {
+		case WireAnthropic:
+			anthropicOn = true
+		case WireChat:
+			chatOn = true
+		case WireResponses:
 			responsesOn = true
 		}
 	}
 	usageEnabled := r.UsageEnable != nil && *r.UsageEnable
-	if !anthropicOn && !responsesOn && !usageEnabled {
+	if !anthropicOn && !responsesOn && !usageEnabled && !(allowChatOnly && chatOn) {
 		return nil, fmt.Errorf("instances.%s: needs the anthropic wire (cld) or the responses wire (cdx); neither is enabled", name)
+	}
+
+	wireAuth := make(map[Wire]string, len(wires))
+	for _, w := range wires {
+		defaultAuth := "bearer"
+		if w == WireAnthropic {
+			defaultAuth = "x-api-key"
+		}
+		a := pt.AuthDefaults[w]
+		if w == WireAnthropic && r.Auth != "" {
+			a = r.Auth
+		}
+		if ov, ok := r.Override[string(w)]; ok && ov.Auth != "" {
+			a = ov.Auth
+		}
+		if a == "" {
+			a = defaultAuth
+		}
+		if a != "bearer" && a != "x-api-key" {
+			return nil, fmt.Errorf("instances.%s.auth: expected x-api-key or bearer", name)
+		}
+		wireAuth[w] = a
 	}
 
 	// Auth is resolved against whichever wire this instance offers, preferring
 	// anthropic when both exist because that is what cld reads.
 	authWire := WireAnthropic
 	if !anthropicOn {
-		authWire = WireResponses
+		if responsesOn {
+			authWire = WireResponses
+		} else {
+			authWire = WireChat
+		}
 	}
-	auth := pt.AuthDefaults[authWire]
-	if ov, ok := r.Override[string(authWire)]; ok && ov.Auth != "" {
-		auth = ov.Auth
-	}
-	if r.Auth != "" {
-		auth = r.Auth
-	}
+	auth := wireAuth[authWire]
 	if auth == "" {
 		auth = "x-api-key"
-	}
-	if auth != "bearer" && auth != "x-api-key" {
-		return nil, fmt.Errorf("instances.%s.auth: expected x-api-key or bearer", name)
 	}
 
 	anthropicWire := ""
@@ -756,6 +791,18 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 		anthropicWire = derive(tpl, base, strings.TrimRight(r.AnthropicBase, "/"))
 		if ov, ok := r.Override["anthropic"]; ok && ov.BaseURL != "" {
 			anthropicWire = strings.TrimRight(ov.BaseURL, "/")
+		}
+	}
+
+	chatWire := ""
+	if chatOn {
+		tpl, ok := pt.WireTemplates[WireChat]
+		if !ok {
+			return nil, fmt.Errorf("instances.%s: type %q has no chat template", name, r.Type)
+		}
+		chatWire = derive(tpl, base, strings.TrimRight(r.AnthropicBase, "/"))
+		if ov, ok := r.Override["chat"]; ok && ov.BaseURL != "" {
+			chatWire = strings.TrimRight(ov.BaseURL, "/")
 		}
 	}
 
@@ -777,18 +824,21 @@ func resolveInstance(name string, r RawInstance, types *ProviderTypes) (*Instanc
 	}
 
 	inst := &Instance{
-		Name:          name,
-		TypeName:      r.Type,
-		BaseURL:       base,
-		AnthropicBase: strings.TrimRight(r.AnthropicBase, "/"),
-		SecretKeyName: firstNonEmpty(r.SecretKeyName, r.ProviderName),
-		CldEnabled:    r.CldEnable != nil && *r.CldEnable,
-		CodexEnabled:  r.CodexEnable != nil && *r.CodexEnable,
-		Wires:         wires,
-		PrimaryWire:   primary,
-		AnthropicWire: anthropicWire,
-		ResponsesWire: responsesWire,
-		Auth:          auth,
+		Name:           name,
+		TypeName:       r.Type,
+		BaseURL:        base,
+		AnthropicBase:  strings.TrimRight(r.AnthropicBase, "/"),
+		SecretKeyName:  firstNonEmpty(r.SecretKeyName, r.ProviderName),
+		CldEnabled:     r.CldEnable != nil && *r.CldEnable,
+		CodexEnabled:   r.CodexEnable != nil && *r.CodexEnable,
+		Wires:          wires,
+		PrimaryWire:    primary,
+		AnthropicWire:  anthropicWire,
+		ChatWire:       chatWire,
+		ResponsesWire:  responsesWire,
+		Auth:           auth,
+		WireAuth:       wireAuth,
+		DiscoveryProxy: strings.TrimSpace(r.DiscoveryProxy),
 		ModelsInclude: r.ModelsInclude,
 		LegacyExclude: r.PIExclude,
 		UsageEnabled:  usageEnabled,
