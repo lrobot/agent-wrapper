@@ -430,3 +430,67 @@ base_url = "https://override.example.test/v1"
 		t.Errorf("multi.WireAuth[responses] = %q, want bearer", multi.WireAuth[WireResponses])
 	}
 }
+
+func TestGlobalDisableSkipsValidationAndEveryLoader(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "instances.toml")
+	body := `version = 3
+
+[instances.off_broken]
+global_disable = true
+type = "nonexistent_type"
+base_url = ""
+cld_enable = true
+codex_enable = true
+usage_enable = true
+
+[instances.off_explicit_false]
+global_disable = false
+type = "tm"
+base_url = "https://a.test"
+secret_key_name = "s"
+cld_enable = true
+wires = [ "anthropic" ]
+`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AGENT_INSTANCES_CONFIG", p)
+
+	types := testTypes(t)
+
+	// LoadInstances (cld/cdx/agusage)
+	set, err := LoadInstances(types, func(r RawInstance) bool { return r.CldEnable != nil && *r.CldEnable })
+	if err != nil {
+		t.Fatalf("LoadInstances: %v", err)
+	}
+	if _, ok := set.Enabled["off_broken"]; ok {
+		t.Error("off_broken must not be enabled")
+	}
+	if len(set.Broken) != 0 {
+		t.Errorf("off_broken must not be validated into Broken, got %+v", set.Broken)
+	}
+	if len(set.GlobalDisabled) != 1 || set.GlobalDisabled[0] != "off_broken" {
+		t.Errorf("GlobalDisabled = %v, want [off_broken]", set.GlobalDisabled)
+	}
+	if _, ok := set.Enabled["off_explicit_false"]; !ok {
+		t.Error("off_explicit_false should remain enabled when global_disable = false")
+	}
+
+	// LoadAllInstances (agent_server)
+	all, err := LoadAllInstances(types)
+	if err != nil {
+		t.Fatalf("LoadAllInstances: %v", err)
+	}
+	if _, ok := all.Enabled["off_broken"]; ok {
+		t.Error("off_broken must not be enabled in LoadAllInstances")
+	}
+	if len(all.Broken) != 0 {
+		t.Errorf("off_broken must not be in Broken for LoadAllInstances, got %+v", all.Broken)
+	}
+	if len(all.GlobalDisabled) != 1 || all.GlobalDisabled[0] != "off_broken" {
+		t.Errorf("all.GlobalDisabled = %v, want [off_broken]", all.GlobalDisabled)
+	}
+	if _, ok := all.Enabled["off_explicit_false"]; !ok {
+		t.Error("off_explicit_false should remain enabled in LoadAllInstances")
+	}
+}

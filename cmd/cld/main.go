@@ -146,6 +146,11 @@ func unavailableReason(name string, set *instances.InstanceSet) (string, bool) {
 			return b.Reason, true
 		}
 	}
+	for _, g := range set.GlobalDisabled {
+		if g == name {
+			return "global_disable is set to true", true
+		}
+	}
 	for _, d := range set.Disabled {
 		if d == name {
 			return "cld_enable is not set to true", true

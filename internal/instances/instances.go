@@ -195,6 +195,7 @@ type RawInstance struct {
 	// Absent means disabled: the instance file is shared with Pi, so visibility
 	// has to be stated rather than inherited. pi_profile and pi_wires are
 	// Pi-only registration controls and are not used by cld/cdx.
+	GlobalDisable *bool               `toml:"global_disable"`
 	CldEnable     *bool               `toml:"cld_enable"`
 	CodexEnable   *bool               `toml:"codex_enable"`
 	Wires         []string            `toml:"wires"`
@@ -589,6 +590,11 @@ type InstanceSet struct {
 	// remembered only so `cld <name>` can explain itself; listing stays silent
 	// about them.
 	Disabled []string
+	// GlobalDisabled lists names with global_disable = true. They are skipped
+	// before any tool opt-in gate or validation across all tools, and remembered
+	// only so launchers can refuse an explicit name instead of falling through
+	// to official mode.
+	GlobalDisabled []string
 	// Broken holds opted-in entries that failed to resolve. These are real
 	// configuration errors and do get reported.
 	Broken []SkippedInstance
@@ -652,6 +658,12 @@ func loadInstancesWithOptions(types *ProviderTypes, visible func(RawInstance) bo
 		},
 	}
 	for name, r := range raw.Instances {
+		// global_disable takes precedence over every tool opt-in flag and skips
+		// validation entirely across cld, cdx, agusage, and agent_server.
+		if r.GlobalDisable != nil && *r.GlobalDisable {
+			set.GlobalDisabled = append(set.GlobalDisabled, name)
+			continue
+		}
 		// The opt-in gate runs before any validation: an entry this launcher was
 		// never asked to use must stay entirely invisible.
 		if !visible(r) {
@@ -666,6 +678,7 @@ func loadInstancesWithOptions(types *ProviderTypes, visible func(RawInstance) bo
 		set.Enabled[name] = inst
 	}
 	sort.Strings(set.Disabled)
+	sort.Strings(set.GlobalDisabled)
 	sort.Slice(set.Broken, func(i, j int) bool { return set.Broken[i].Name < set.Broken[j].Name })
 	return set, nil
 }

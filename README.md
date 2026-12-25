@@ -1,44 +1,35 @@
-# cld / cdx (Go)
+# agent-wrapper (Go)
 
-两个 launcher，同一个实例文件：
+跨平台、零运行时依赖的单一静态二进制工具集，共用 `~/.agent_instances.toml` 与 `ai-info/provider-types.toml`：
 
-| 二进制 | 目标 CLI | wire | 启用开关 |
-|---|---|---|---|
-| `cld` | Claude Code | `anthropic` | `cld_enable = true` |
-| `cdx` | Codex CLI | `responses` | `codex_enable = true` |
-
-`cld` 用配置好的网关启动 Claude Code：从实例文件挑实例、取密钥、注入
-`ANTHROPIC_*`，然后 exec 真正的 `claude`。这是原 TypeScript 版的 Go 重写：
-同样的命令行、同样的行为，但**一个静态二进制、零运行时依赖、三平台通用**。
-
-`cdx` 是它的对称实现，把同一个实例接到 Codex CLI 上（详见下文 cdx 一节）。
-
-## 为什么重写
-
-| | TypeScript 版 | Go 版 |
+| 二进制 | 用途 | 启用开关 / wire |
 |---|---|---|
-| 运行时依赖 | Bun 编译产物 + `yq` 子进程 | 无 |
-| 配置解析 | 每次调用 `yq`（约 50 ms/次） | 进程内 TOML |
-| Windows | bash 依赖，取密钥困难 | 原生 `secret.ps1` 调用 |
-| 安装 | 手工构建 | `mise use -g github:lrobot/cld` |
-| 实例格式 | v2 + 独立的 providers.toml | 直接读 v3（type + base_url） |
+| `cld` | Claude Code 启动器 | `cld_enable = true` + `anthropic` |
+| `cdx` | Codex CLI 启动器 | `codex_enable = true` + `responses` |
+| `agp` | Antigravity 多账号切换 / 并发隔离 / `usage` / `statusline` | 独立账号 Vault |
+| `agusage` | 统一查询实例与 `agp` 额度、余额与重置时间（表 / `--json` / `--yaml`） | `usage_enable = true` |
+| `agent_server` | 无 Key 本地 LLM 网关与实例测速 Web UI（内嵌 Vite + React + TS） | 加载全部未全局禁用实例 |
 
-解析逻辑与 `pi-exts/pi-yaml-providers` 共用同一套语义：类型定义来自
-`lrobot/ai-info` 的 `provider-types.toml`，端点由 `{base}` 与
-`{anthropic_base}` 派生。
+> 所有工具共享 `global_disable = true`：实例一旦设置该字段，`cld`、`cdx`、`agusage`、`agent_server`（以及 `pi-toml-providers`）都会直接跳过校验与加载；`cld <name>` / `cdx <name>` 会显式拒绝执行而不会误回退到官方模式。
 
 ## 安装
 
 ```bash
-mise use -g github:lrobot/cld@0.1.0
+mise use -g github:lrobot/agent-wrapper@0.3.0
 cld --version
+cdx --version
+agp --version
+agusage --version
+agent_server --version
 ```
 
 或从源码：
 
 ```bash
-mise run install-local     # 编译 cld 与 cdx 到 ~/.local/bin，并刷新补全
+mise run install-local     # 构建 Web UI 并编译安装全部 5 个二进制到 ~/.local/bin
 ```
+
+> 提示：若在多机 `mise` 配置中刚发布新版本就被 `minimum_release_age` 拦截，可用 `MISE_MINIMUM_RELEASE_AGE=0 mise install agent-wrapper@0.3.0` 安装或显式锁定版本号。
 
 ## 使用
 
